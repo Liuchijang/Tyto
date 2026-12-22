@@ -1,0 +1,35 @@
+/* Tyto is the barn owl genus: night teal and lamp amber. */
+:root {
+  --md-text-font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --md-code-font: "Cascadia Code", Consolas, ui-monospace, monospace;
+  --md-primary-fg-color: #17404a;
+  --md-primary-fg-color--light: #2b6472;
+  --md-primary-fg-color--dark: #0f2c33;
+  --md-primary-bg-color: #fff;
+  --md-accent-fg-color: #a8630b;
+}
+[data-md-color-scheme="default"] {
+  --md-typeset-a-color: #16606f;
+}
+[data-md-color-scheme="slate"] {
+  --md-hue: 195;
+  --md-primary-fg-color: #12323a;
+  --md-typeset-a-color: #7cc7d6;
+  --md-accent-fg-color: #f0b75a;
+}
+
+.md-typeset h1 { font-weight: 650; letter-spacing: -0.015em; color: var(--md-default-fg-color); }
+.md-typeset h2 { font-weight: 620; letter-spacing: -0.01em; }
+
+/* The reference is mostly wide tables whose first columns are short identifiers. */
+.md-typeset table:not([class]) { font-size: 0.68rem; }
+.md-typeset table:not([class]) th { min-width: 0; }
+.md-typeset table:not([class]) td:first-child code,
+.md-typeset table:not([class]) td:not(:last-child) code:only-child { white-space: nowrap; }
+
+.tyto-lead { font-size: 1.02rem; line-height: 1.6; max-width: 38rem; }
+.md-typeset .tyto-shot { display: block; width: 100%; max-width: 860px; margin: 1.6rem 0; border-radius: 6px; }
+.md-typeset .md-button { margin: 0 0.4rem 0.4rem 0; }
+[data-md-color-scheme="slate"] .md-typeset .md-button { color: #7cc7d6; border-color: #2b6472; }
+[data-md-color-scheme="slate"] .md-typeset .md-button--primary { color: #fff; background-color: #2b6472; }
+.md-typeset .md-button:is(:hover, :focus) { color: #fff; background-color: #a8630b; border-color: #a8630b; }

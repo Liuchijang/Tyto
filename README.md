@@ -79,7 +79,7 @@ is the exception: it reads files the operator already holds.
 <td width="33%" valign="top">💽 <b>Native acquisition</b><br>Backup semantics, registry hive save APIs, and raw NTFS reads of <code>$MFT</code>, <code>$UsnJrnl:$J</code> and <code>$Secure:$SDS</code> from every fixed drive.</td>
 </tr>
 <tr>
-<td valign="top">🔓 <b>Locked files get three attempts</b><br>Plain copy, then backup semantics, then a raw NTFS read of the file.</td>
+<td valign="top">🔓 <b>Locked files get three attempts</b><br>Plain copy, then backup semantics, then a raw NTFS read, for the hives, databases and browser files Windows keeps open.</td>
 <td valign="top">🧩 <a href="#available-modules"><b>15 collectors, 18 analyzers</b></a><br>NTFS, event logs, execution artifacts, jump lists, shell links, the registry, WMI, SRUM and browsers.</td>
 <td valign="top">🛡️ <a href="https://github.com/Liuchijang/Tyto/wiki/Event-Log"><b>Reads evidence without changing it</b></a><br>Event logs are parsed from a staged copy, because opening a dirty <code>.evtx</code> makes Windows rewrite it. Hives are parsed from the file, not mounted.</td>
 </tr>
@@ -100,8 +100,8 @@ beside the scheme that wrapped them, and the encrypted stores are collected inta
 
 ## How It Works
 
-Every collector finishes before any analyzer starts, so volatile state is captured first and
-analyzers only ever read what the run already holds.
+Every collector finishes before any analyzer starts, so volatile state is captured before time goes
+into parsing, and analyzers only ever read what the run already holds.
 
 <details>
 <summary>The pipeline as text</summary>
@@ -244,7 +244,7 @@ description.
 | `mft` | `ntfs` | Collects the `$MFT` via raw disk access, from every fixed drive |
 | `secure_sds` | `ntfs` | Collects the `$Secure:$SDS` stream, from every fixed drive |
 | `usnjrnl` | `ntfs` | Collects the `$UsnJrnl:$J` USN Change Journal, from every fixed drive |
-| `autoruns` | `live` | Captures autostart configuration from the running system: services, run keys per machine and per user SID, scheduled tasks with their actions and triggers, and every startup folder. **Live state, not an artifact** |
+| `autoruns` | `live` | Captures autostart configuration from the running system: services, run keys per machine and per loaded user hive, scheduled tasks with their actions, account and triggers, and every startup folder. **Live state, not an artifact** |
 | `process_explorer` | `live` | Captures running processes with command lines and owners, every loaded module, and TCP/UDP connections joined to the owning process. Falls back to `netstat -ano` where the `Get-Net*` cmdlets are unavailable. **Live state, not an artifact** |
 | `registry` | `registry` | Collects primary registry hives and transaction logs (excludes `SECURITY`, which requires `SYSTEM`, not just Administrator) |
 | `srum` | `system` | Collects the SRUM database (`SRUDB.dat`) |
@@ -265,23 +265,23 @@ artifact had been copied, a memory image included. Use `collect` for them, not `
 
 | Name | Category | Description |
 |---|---|---|
-| `amcache_parser` | `execution` | Parses Amcache artifacts |
+| `amcache_parser` | `execution` | Parses `Amcache.hve`: executables with their SHA-1, whether or not an installed program claims them, installed programs, drivers, devices and shortcuts. Eight CSVs |
 | `browser_history_parser` | `browser` | Parses visits and downloads from Chromium `History` and Firefox `places.sqlite`. Downloads carry the redirect chain and the decoded Safe Browsing verdict |
 | `browser_cookies_parser` | `browser` | Parses cookie metadata — host, path, creation, expiry, last access, `Secure`/`HttpOnly`/`SameSite` — from every cookie store a profile has |
 | `browser_credentials_parser` | `browser` | Parses saved-login metadata and autofill from `Login Data`, `Web Data`, `logins.json` and `formhistory.sqlite`. Separate from the other browser analyzers so a triage can skip the most sensitive artifacts |
 | `browser_profile_parser` | `browser` | Parses bookmarks with folder paths, installed extensions with their permissions and content scripts, selected profile settings, omnibox shortcuts, media history and DIPS bounce records |
 | `eventlog_parser` | `eventlog` | Parses EVTX logs |
 | `jumplist_parser` | `execution` | Parses jump lists: the DestList of each automatic file and the LNK bodies both kinds wrap. Reports what was opened, in what order, on which machine, from which volume, and the target's own size, timestamps and `$MFT` position. Three CSVs: a row per file (including the empty ones), a row per DestList entry, and a row per link in a custom destinations file |
-| `mft_parser` | `ntfs` | Parses `$MFT` into CSV, streaming one row per record with resolved full paths |
+| `mft_parser` | `ntfs` | Parses `$MFT` into CSV, one row per file with its resolved full path. A file spread over several records is put back together, and a deleted file is not placed under a folder that has since been replaced |
 | `prefetch_parser` | `execution` | Parses Prefetch records, decompressing the Windows 10/11 container first. Reports up to **eight execution timestamps** per program with the run count, the volumes it touched with their serials and creation times, and every file and directory the traced runs loaded. Versions 17 through 31 (XP to Windows 11). Four CSVs: per-record summary, a run-time timeline, volumes, and path references |
 | `recentdocs_parser` | `registry` | Parses RecentDocs entries |
 | `recentfiles_parser` | `execution` | Parses Recent and Office Recent shell links. Carries the link file's own creation and modification times — the first and last time that document was opened — alongside everything the link records about the target, including the serial and label of a volume that has since been unplugged |
 | `runmru_parser` | `registry` | Parses RunMRU entries |
-| `secure_sds_parser` | `ntfs` | Parses Secure SDS data |
+| `secure_sds_parser` | `ntfs` | Parses `$Secure:$SDS`: the owner, group and access list sizes behind each `SecurityId` in the `$MFT` output |
 | `shimcache_parser` | `registry` | Parses ShimCache |
 | `srum_parser` | `system` | Parses the SRUM database into one CSV per provider table, resolving application and user IDs through `SruDbIdMapTable`, network adapter types out of the interface LUID, and Wi-Fi profile names from the `SOFTWARE` hive |
 | `userassist_parser` | `registry` | Parses UserAssist |
-| `usnjrnl_parser` | `ntfs` | Parses USN records, joining in each record's `$MFT` name, path and timestamps when `mft` or `mft_parser` is part of the run |
+| `usnjrnl_parser` | `ntfs` | Parses USN records, joining in `$MFT` paths, sizes and timestamps when `mft` or `mft_parser` is part of the run. The join checks sequence numbers, so a reused entry does not lend its details to a file that is gone |
 | `wmi_parser` | `system` | Reports WMI event-subscription persistence from two sources. It carves `__FilterToConsumerBinding`, `__EventFilter` and the consumer records out of `OBJECTS.DATA` — the run's collected copy, or the live host's file — which is what makes it work offline and what lets it recover subscriptions already deleted from the repository. When analyzing the live machine it additionally queries `root\subscription` for the authoritative current view plus the namespace tree. The two sets of CSVs keep separate names because they are separate evidence |
 
 </details>
@@ -319,14 +319,14 @@ to say so.
 | `eventlog_parser` | `TimeCreatedUTC` | EVTX record `SystemTime` (FILETIME), rendered through .NET's round-trip `"o"` format under the invariant culture so the column never depends on the operator's regional settings |
 | `amcache_parser` | `KeyLastWriteTimestamp`, `FileKeyLastWriteTimestamp` | Hive key last-write FILETIME |
 | | `DriverTimeStamp` | A `REG_DWORD` holding the driver's PE `TimeDateStamp` — Unix epoch **seconds**, not a FILETIME |
-| | `DriverVerDate`, `Date`, `DriverLastWriteTime`, `LinkDate` | Text values inside the hive |
-| `shimcache_parser` | `LastModifiedUTC`, `LastUpdateUTC` | FILETIME inside the cache entry |
+| | `DriverVerDate`, `Date`, `DriverLastWriteTime`, `LinkDate`, `InstallDate`, `MsiInstallDate` | Text values inside the hive |
+| `shimcache_parser` | `LastModifiedUTC` | FILETIME inside the cache entry. `LastUpdateUTC` is always empty: only the Windows XP format has it, and that one is not parsed |
 | `userassist_parser` | `LastExecutedUTC`, `KeyLastWriteTimestamp` | FILETIME in the value blob and on the hive key. `FocusTimeMS` beside them is a **duration** in milliseconds, not an instant |
 | `recentdocs_parser`, `runmru_parser` | `KeyLastWriteTimestamp` | Hive key last-write FILETIME |
 | `srum_parser` | per provider table — `ConnectStartTime`, `*TimeStamp`, … | FILETIME for most columns and an ESE `DateTime` for others; both are accepted. `ConnectedTime` is a **duration** in seconds and is added to the row's start time rather than printed |
 | `browser_*_parser`, Chromium | `VisitTimeUTC`, `LastVisitUTC`, `CreationUTC`, `ExpiresUTC`, `DateAddedUTC`, … | Microseconds since **1601-01-01** (the WebKit epoch) |
-| `browser_*_parser`, Firefox | the same columns | Microseconds since **1970-01-01** — except `logins.json`, which uses **milliseconds** |
-| `browser_profile_parser` | the Media History columns | Unix epoch **seconds** |
+| `browser_*_parser`, Firefox | the same columns | Microseconds since **1970-01-01** — except `logins.json`, which uses **milliseconds**, and cookie expiry, which uses seconds or, from schema 16, milliseconds |
+| `browser_profile_parser` | the Media History columns | **Seconds** since 1601-01-01 |
 | `autoruns`, `process_explorer` (collectors) | `LastRunTimeUTC`, `NextRunTimeUTC`, `LastWriteTimeUTC`, `CreationDateUTC`, `CreationTimeUTC` | A .NET `DateTime` in **local** time, converted by `ConvertTo-TytoUtc`. Along with `eventlog_parser` these are the only paths that convert rather than re-render, because .NET hands the script local time |
 | `wmi_parser` | none | The object store keeps no creation time for a subscription and the CIM query selects no date-bearing property, so no column is named after one |
 
@@ -378,15 +378,15 @@ not found, the `ram` module fails gracefully and records the error in the run su
 <img src="https://img.shields.io/badge/Lip_Gloss-Terminal_UI-7D56F4?style=for-the-badge" alt="Lip Gloss">
 <img src="https://img.shields.io/badge/golang.org%2Fx%2Fsys-Windows_APIs-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="golang.org/x/sys">
 <img src="https://img.shields.io/badge/modernc.org%2Fsqlite-Embedded_SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="modernc.org/sqlite">
-<img src="https://img.shields.io/badge/go--ese-ESE%2FJET_Blue-4B8BBE?style=for-the-badge" alt="go-ese">
 </p>
 
-`modernc.org/sqlite` reads browser databases and `www.velocidex.com/golang/go-ese` reads the SRUM
-database's ESE format. Both are pure Go, so a release build stays a single static `tyto.exe` with
-no runtime dependencies.
+`modernc.org/sqlite` reads browser databases. Every other format, including the ESE database behind
+SRUM, is read by Tyto's own code. It is all pure Go, so a release build stays a single static
+`tyto.exe` with no runtime dependencies.
 
 ## Resources
 
+- 🌐 [Documentation site](https://liuchijang.github.io/Tyto/)
 - 📚 [Artifact and output reference (wiki)](https://github.com/Liuchijang/Tyto/wiki)
 - 🕒 [Conventions that hold across every output file](https://github.com/Liuchijang/Tyto/wiki#conventions-that-hold-across-every-output-file)
 - 🔗 [Shell link columns, shared by jump lists and Recent files](https://github.com/Liuchijang/Tyto/wiki/Shell-Link-Columns)
