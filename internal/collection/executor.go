@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/Liuchijang/Tyto/internal/module"
 	"github.com/Liuchijang/Tyto/internal/output"
 	"github.com/Liuchijang/Tyto/internal/platform"
+	"github.com/Liuchijang/Tyto/internal/utils"
 )
 
 func runModules(ctx context.Context, modules []module.Module, mgr *output.Manager, opts Options) []module.Result {
@@ -206,9 +209,21 @@ func runModule(parent context.Context, mod module.Module, mgr *output.Manager, o
 	}()
 
 	var run moduleRun
+	returned := false
 	select {
 	case run = <-completed:
 	case <-ctx.Done():
+		// A module that honours cancellation is on its way back with what it has
+		// already written. Abandoning it at once left those files in the archive
+		// and out of the manifest.
+		select {
+		case run = <-completed:
+			returned = true
+		case <-time.After(cancelGrace):
+		}
+		if returned {
+			break
+		}
 		result.Success = false
 		result.Error = fmt.Sprintf("module did not return before %s", ctx.Err())
 		log.Failed(mod.Name(), fmt.Errorf("%s", result.Error))
@@ -216,6 +231,12 @@ func runModule(parent context.Context, mod module.Module, mgr *output.Manager, o
 	}
 
 	if run.panicValue != nil {
+		// What an analyzer finished before it panicked is still in its directory and
+		// goes into the archive, so it is hashed and listed under the failure.
+		// Collectors share directories, and another one's files must not be claimed.
+		if module.ModeOf(mod) == module.ModeAnalyzer {
+			result.FilesCollected = hashModuleDir(artifactDir)
+		}
 		panic(run.panicValue)
 	}
 	if run.viaRequest {
@@ -245,6 +266,28 @@ func runModule(parent context.Context, mod module.Module, mgr *output.Manager, o
 	result.Success = true
 	log.Done(mod.Name(), len(files), "artifacts", time.Since(startedAt))
 	return result
+}
+
+// cancelGrace is how long a cancelled module gets to return its partial result.
+const cancelGrace = 5 * time.Second
+
+func hashModuleDir(dir string) []module.FileInfo {
+	var files []module.FileInfo
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil
+		}
+		fi, err := utils.FileInfoFromPath(path)
+		if err != nil {
+			return nil
+		}
+		if rel, err := filepath.Rel(dir, path); err == nil {
+			fi.Path = rel
+		}
+		files = append(files, fi)
+		return nil
+	})
+	return files
 }
 
 type moduleRun struct {

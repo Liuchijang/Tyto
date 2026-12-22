@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Liuchijang/Tyto/internal/acquisition"
 	"github.com/Liuchijang/Tyto/internal/logging"
 	"github.com/Liuchijang/Tyto/internal/module"
 	"github.com/Liuchijang/Tyto/internal/platform"
@@ -53,6 +54,9 @@ func (c *jumplistCollector) Collect(ctx context.Context, req module.CollectReque
 		return module.CollectResult{OutputPath: outDir, Error: fmt.Errorf("list user profiles: %w", err).Error()}
 	}
 
+	rawPool := &acquisition.RawVolumePool{}
+	defer rawPool.Close()
+
 	var files []module.FileInfo
 	var warnings []string
 	for _, user := range users {
@@ -61,7 +65,7 @@ func (c *jumplistCollector) Collect(ctx context.Context, req module.CollectReque
 				return module.CollectResult{Files: files, OutputPath: outDir, Error: err.Error()}
 			}
 
-			collected, kindWarnings := collectDir(filepath.Join(user.Path, recentRelPath, kind), outDir, user.Name, kind)
+			collected, kindWarnings := collectDir(filepath.Join(user.Path, recentRelPath, kind), outDir, user.Name, kind, rawPool.Acquire)
 			files = append(files, collected...)
 			warnings = append(warnings, kindWarnings...)
 			if len(collected) > 0 {
@@ -85,8 +89,8 @@ func (c *jumplistCollector) Collect(ctx context.Context, req module.CollectReque
 }
 
 // collectDir copies one destination folder for one user.
-func collectDir(srcDir, outDir, user, kind string) ([]module.FileInfo, []string) {
-	files, warnings, err := utils.CopyDirFiles(srcDir, outDir, filepath.Join("users", user, kind), nil)
+func collectDir(srcDir, outDir, user, kind string, copyFile func(src, dst string) (module.FileInfo, error)) ([]module.FileInfo, []string) {
+	files, warnings, err := utils.CopyDirFiles(srcDir, outDir, filepath.Join("users", user, kind), nil, copyFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil

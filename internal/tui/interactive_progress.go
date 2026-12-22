@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/Liuchijang/Tyto/internal/module"
 	"github.com/Liuchijang/Tyto/internal/output"
-	"github.com/Liuchijang/Tyto/internal/resource"
 )
 
 type collectorStatus string
@@ -24,6 +22,7 @@ const (
 	statusRunning collectorStatus = "RUNNING"
 	statusSuccess collectorStatus = "SUCCESS"
 	statusFailed  collectorStatus = "FAILED"
+	statusSkipped collectorStatus = "SKIPPED"
 )
 
 type progressRow struct {
@@ -250,11 +249,7 @@ func (m CollectionProgressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case CollectorFinishedMsg:
 		if msg.Index >= 0 && msg.Index < len(m.rows) {
 			m.rows[msg.Index].result = &msg.Result
-			if msg.Result.Success {
-				m.rows[msg.Index].status = statusSuccess
-			} else {
-				m.rows[msg.Index].status = statusFailed
-			}
+			m.rows[msg.Index].status = statusOfResult(msg.Result)
 		}
 		m.syncViewport()
 		return m, nil
@@ -328,15 +323,15 @@ func (m CollectionProgressModel) bodyHeaderLines(width, height int) []string {
 		titleStyle.Render(trimToWidth(m.collectionPhaseTitle(), width)),
 	}
 
-	if m.completed {
-		if m.err != nil {
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("175")).Render(trimToWidth(progressSanitizeError(m.err.Error()), width)))
-		} else {
-			lines = append(lines, subtleStyle.Render(trimToWidth(
-				fmt.Sprintf("Output: %s", progressEmptyFallback(m.outputDir, "-")),
-				width,
-			)))
+	// Shown during the run too, so the rows do not move down a line when it ends.
+	if m.completed && m.err != nil {
+		lines = append(lines, statusFailStyle.Render(trimToWidth(progressSanitizeError(m.err.Error()), width)))
+	} else {
+		status := "Output: " + progressEmptyFallback(m.outputDir, "-")
+		if m.report != nil {
+			status += "  |  Duration: " + output.FormatDuration(m.report.TotalDuration)
 		}
+		lines = append(lines, subtleStyle.Render(trimToWidth(status, width)))
 	}
 
 	lines = append(lines, "")
@@ -356,87 +351,13 @@ func (m CollectionProgressModel) collectionPhaseTitle() string {
 	return "Collecting Artifacts"
 }
 
-func (m CollectionProgressModel) renderRunningContent(width int) string {
-	lines := make([]string, 0, len(m.rows)*2+2)
-	for _, row := range m.rows {
-		lines = append(lines, m.renderProgressRow(row, width))
-	}
-	return strings.Join(lines, "\n")
-}
-
-func (m CollectionProgressModel) renderProgressRow(row progressRow, width int) string {
-	statusText := string(row.status)
-	statusWidth := 12
-	successStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("182"))
-	errorStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("175"))
-	switch row.status {
-	case statusRunning:
-		statusText = fmt.Sprintf("%s %s", m.spinner.View(), row.status)
-	case statusSuccess:
-		statusText = successStyle.Render("[OK] " + statusText)
-	case statusFailed:
-		statusText = errorStyle.Render("[-] " + statusText)
-	case statusWaiting:
-		statusText = subtleStyle.Render("... " + statusText)
-	}
-
-	if width < 32 {
-		return trimToWidth(
-			fmt.Sprintf("%s [%s] %s", statusText, row.category, row.name),
-			width,
-		)
-	}
-
-	categoryWidth := min(max(width/8, 8), 14)
-	nameWidth := min(max(width/5, 10), 24)
-	category := trimToWidth("["+row.category+"]", categoryWidth)
-	name := trimToWidth(row.name, nameWidth)
-
-	line := strings.Join([]string{
-		progressPadVisibleWidth(statusText, statusWidth),
-		progressPadVisibleWidth(category, categoryWidth),
-		progressPadVisibleWidth(name, nameWidth),
-	}, " ")
-	if row.result == nil {
-		return trimToWidth(line, width)
-	}
-
-	details := progressSanitizeError(m.progressDetails(row))
-	detailWidth := width - lipgloss.Width(line) - 2
-	if detailWidth <= 4 {
-		return trimToWidth(line, width)
-	}
-
-	return line + "  " + subtleStyle.Render(trimToWidth(details, detailWidth))
-}
-
-func (m CollectionProgressModel) progressDetails(row progressRow) string {
-	if row.result == nil {
-		return ""
-	}
-	if row.result.Success {
-		details := fmt.Sprintf(
-			"files=%d  size=%s  duration=%s",
-			len(row.result.FilesCollected),
-			resource.FormatBytes(module.TotalSize(row.result.FilesCollected)),
-			row.result.Duration.Round(100*time.Millisecond).String(),
-		)
-		if row.result.Error != "" {
-			details += "  warning=" + progressSanitizeError(row.result.Error)
-		}
-		return details
-	}
-	return fmt.Sprintf(
-		"duration=%s  error=%s",
-		row.result.Duration.Round(100*time.Millisecond).String(),
-		progressSanitizeError(row.result.Error),
-	)
-}
-
 func (m CollectionProgressModel) statusLine() string {
 	running, waiting, done := m.statusCounts()
+	// Unstyled: the frame's own colour reset would end the banner row's colour with it.
+	frame := m.spinner
+	frame.Style = lipgloss.NewStyle()
 	parts := []string{
-		fmt.Sprintf("%s Running: %d", m.spinner.View(), running),
+		fmt.Sprintf("%s Running: %d", frame.View(), running),
 		fmt.Sprintf("Waiting: %d", waiting),
 		fmt.Sprintf("Finished: %d/%d", done, len(m.rows)),
 		fmt.Sprintf("Workers: %s", m.workers),
@@ -457,6 +378,8 @@ func (m *CollectionProgressModel) syncViewport() {
 	bodyHeaderHeight := len(m.bodyHeaderLines(innerWidth, innerHeight))
 	m.viewport.Width = max(1, innerWidth)
 	m.viewport.Height = max(1, innerHeight-bodyHeaderHeight)
+	// On a screen too short for the panel title, module rows win over column titles.
+	withHeader := bodyHeaderHeight > 0
 
 	if m.completed {
 		if m.err != nil {
@@ -464,12 +387,12 @@ func (m *CollectionProgressModel) syncViewport() {
 			return
 		}
 		if m.report != nil {
-			m.viewport.SetContent(m.report.RenderTerminal(m.viewport.Width))
+			m.viewport.SetContent(renderReport(*m.report, m.viewport.Width, withHeader))
 		}
 		return
 	}
 
-	m.viewport.SetContent(m.renderRunningContent(m.viewport.Width))
+	m.viewport.SetContent(strings.Join(renderModuleTable(m.rows, m.spinner.View(), m.viewport.Width, withHeader), "\n"))
 }
 
 func (m CollectionProgressModel) bannerStateSummary() string {
@@ -479,10 +402,10 @@ func (m CollectionProgressModel) bannerStateSummary() string {
 		}
 		if m.report != nil {
 			return fmt.Sprintf(
-				"Succeeded: %d | Failed: %d | Total: %d | Workers: %s",
+				"Succeeded: %d  |  Failed: %d  |  Skipped: %d  |  Workers: %s",
 				m.report.SuccessCount,
 				m.report.FailureCount,
-				m.report.CollectorsTotal,
+				m.report.SkippedCount,
 				m.report.Workers,
 			)
 		}
@@ -518,7 +441,7 @@ func (m CollectionProgressModel) footerHint() string {
 			return "Collection stopped with an error. Review the message above, then close this screen."
 		}
 		if m.report != nil {
-			return fmt.Sprintf("Completed: %d succeeded, %d failed. Scroll to inspect the rendered summary report.", m.report.SuccessCount, m.report.FailureCount)
+			return "Collection finished. Scroll down for the full text of failures and warnings, and the run details."
 		}
 		return "Collection completed. Close this screen when you are done reviewing the output."
 	}

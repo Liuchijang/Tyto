@@ -277,7 +277,7 @@ var jumpListAutomaticHeader = append([]string{
 
 var jumpListCustomHeader = append([]string{
 	"User", "SourceFile", "AppId", "AppIdDescription", "CategoryIndex", "CategoryName",
-	"Rank", "FooterTerminated", "LnkIndex", "LnkBytes",
+	"CategoryType", "FooterTerminated", "LnkIndex", "LnkBytes",
 }, lnkColumns...)
 
 // automaticFileRow accounts for one automaticDestinations-ms file.
@@ -384,13 +384,6 @@ func automaticEntryRows(source jumpListSource, auto *jumplist.Automatic) [][]str
 func customEntryRows(source jumpListSource, custom *jumplist.Custom) [][]string {
 	var rows [][]string
 	for categoryIndex, category := range custom.Categories {
-		// An unterminated tail's header fields were not read, so the columns fed
-		// from them are left empty rather than filled with a zero that reads like
-		// a measurement.
-		rank := ""
-		if category.HeaderParsed {
-			rank = strconv.FormatUint(uint64(category.Rank), 10)
-		}
 		for lnkIndex, lnk := range category.Lnks {
 			values, _ := parseEmbeddedLnk(lnk)
 			row := []string{
@@ -400,7 +393,7 @@ func customEntryRows(source jumpListSource, custom *jumplist.Custom) [][]string 
 				jumplist.AppIDDescription(custom.AppID),
 				strconv.Itoa(categoryIndex),
 				category.Name,
-				rank,
+				category.Kind,
 				strconv.FormatBool(category.Terminated),
 				strconv.Itoa(lnkIndex),
 				strconv.Itoa(len(lnk)),

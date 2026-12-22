@@ -69,8 +69,8 @@ func (c *usnJrnlParser) Analyze(ctx context.Context, req module.AnalyzeRequest) 
 		sources = collectedUSNJournalSources(dir)
 	}
 
-	recordMap, pathCache, enriched, err := loadMFTForUSN(ctx, req)
-	if err != nil {
+	recordMap, pathCache, enriched, errs := loadMFTForUSN(ctx, req)
+	if err := ctx.Err(); err != nil {
 		return analyzerError(outDir, err)
 	}
 
@@ -95,7 +95,6 @@ func (c *usnJrnlParser) Analyze(ctx context.Context, req module.AnalyzeRequest) 
 		enriched:  enriched,
 	}
 
-	var errs []string
 	loaded, rows := 0, 0
 	for _, src := range sources {
 		if err := ctx.Err(); err != nil {
@@ -119,7 +118,7 @@ func (c *usnJrnlParser) Analyze(ctx context.Context, req module.AnalyzeRequest) 
 	if err != nil {
 		return analyzerError(outDir, err)
 	}
-	return module.AnalyzeResult{Files: []module.FileInfo{recordsInfo}, OutputPath: outDir}
+	return module.AnalyzeResult{Files: []module.FileInfo{recordsInfo}, OutputPath: outDir, Error: strings.Join(errs, "; ")}
 }
 
 // usnJournalSource names a journal and how to read it. Loading is deferred so a
@@ -181,29 +180,27 @@ type usnStreamWriter struct {
 // the CSV. A journal that loads but does not parse leaves both untouched beyond
 // its load, exactly as the discarded per-drive row slice used to.
 func (w usnStreamWriter) run(src usnJournalSource, loaded, rows *int) error {
-	data, err := src.load()
-	if err != nil {
-		return err
+	data, loadErr := src.load()
+	if len(data) == 0 && loadErr != nil {
+		return loadErr
 	}
 	*loaded++
 
 	written, err := w.write(data, src.drive)
 	*rows += written
-	return err
+	if err != nil {
+		return err
+	}
+	return loadErr
 }
 
 func (w usnStreamWriter) write(data []byte, drive string) (int, error) {
-	// The whole buffer is validated before a single row is emitted. A malformed
-	// record length means the offsets past it are guesses, and a drive that
-	// fails this check has always contributed nothing rather than a prefix —
-	// streaming must not turn that into a half-written volume.
-	if err := walkUSNRecords(data, nil); err != nil {
-		return 0, err
-	}
-
-	written := 0
+	// Records ahead of a malformed length are sound and are written; the offsets past
+	// it are guesses. The error says where the journal broke off, so the rows that
+	// did come out are not taken for all of it.
+	written, unread := 0, 0
 	var writeErr error
-	_ = walkUSNRecords(data, func(record []byte, offset int, major uint16) {
+	walkErr := walkUSNRecords(data, func(record []byte, offset int, major uint16) {
 		if writeErr != nil {
 			return
 		}
@@ -216,6 +213,7 @@ func (w usnStreamWriter) write(data []byte, drive string) (int, error) {
 			row, ok = parseUSNRecordV3(record, uint64(offset), w.enriched)
 		}
 		if !ok {
+			unread++
 			return
 		}
 		if err := w.stream.Write(append([]string{drive}, row...)); err != nil {
@@ -224,7 +222,15 @@ func (w usnStreamWriter) write(data []byte, drive string) (int, error) {
 		}
 		written++
 	})
-	return written, writeErr
+	switch {
+	case writeErr != nil:
+		return written, writeErr
+	case walkErr != nil:
+		return written, fmt.Errorf("only the first %d record(s) were read: %w", written, walkErr)
+	case unread > 0:
+		return written, fmt.Errorf("%d record(s) of an unsupported version or damaged were not written", unread)
+	}
+	return written, nil
 }
 
 // errStreamWrite marks a failure of the CSV itself rather than of one journal.
@@ -291,6 +297,9 @@ func readLiveUSNJournal(ctx context.Context, drive string) ([]byte, error) {
 		}
 
 		err = windows.DeviceIoControl(handle, fsctlReadUsnJournal, (*byte)(unsafe.Pointer(&readData)), uint32(unsafe.Sizeof(readData)), &buf[0], uint32(len(buf)), &bytesReturned, nil)
+		if err != nil && !errors.Is(err, windows.ERROR_HANDLE_EOF) {
+			return payload, fmt.Errorf("journal read stopped at USN %d: %w", readData.StartUsn, err)
+		}
 		if err != nil || bytesReturned <= 8 {
 			break
 		}
@@ -306,25 +315,23 @@ func readLiveUSNJournal(ctx context.Context, drive string) ([]byte, error) {
 	return payload, nil
 }
 
-func loadMFTForUSN(ctx context.Context, req module.AnalyzeRequest) (mftRowIndex, map[mftKey]string, bool, error) {
-	shouldEnrich := req.IsSelected("mft") || req.IsSelected("mft_parser")
-	if !shouldEnrich {
+// loadMFTForUSN returns the $MFT rows to join against, or enriched=false when there
+// are none. The journal is worth writing on its own, so nothing here is fatal; the
+// warnings say why the join is missing or short.
+func loadMFTForUSN(ctx context.Context, req module.AnalyzeRequest) (mftRowIndex, map[mftKey]string, bool, []string) {
+	if !req.IsSelected("mft") && !req.IsSelected("mft_parser") {
 		return nil, nil, false, nil
 	}
 
-	rows, parseErrs, err := loadMFTRows(ctx, req)
+	rows, warnings, err := loadMFTRows(ctx, req)
+	if errors.Is(err, errNoCollectedSource) {
+		return nil, nil, false, nil
+	}
 	if err != nil {
-		// A run that collected the journal but not the $MFT still has journal
-		// records worth writing, so a missing $MFT drops enrichment instead of
-		// failing the analyzer. Only offline runs reach this: on a live host the
-		// volumes are always readable.
-		if errors.Is(err, errNoCollectedSource) {
-			return nil, nil, false, nil
-		}
-		return nil, nil, false, fmt.Errorf("parse live $MFT for USN enrichment: %w", err)
+		return nil, nil, false, []string{fmt.Sprintf("not enriched, $MFT could not be parsed: %v", err)}
 	}
 	if len(rows) == 0 {
-		return nil, nil, false, fmt.Errorf("no MFT records available for USN enrichment: %s", strings.Join(parseErrs, "; "))
+		return nil, nil, false, []string{"not enriched, no MFT records available: " + strings.Join(warnings, "; ")}
 	}
 
 	// Whole rows, not just parent links: USN enrichment copies name, extension
@@ -333,7 +340,7 @@ func loadMFTForUSN(ctx context.Context, req module.AnalyzeRequest) (mftRowIndex,
 	for _, row := range rows {
 		recordMap[mftKey{Drive: row.Drive, Record: row.RecordNumber}] = row
 	}
-	return recordMap, make(map[mftKey]string, len(recordMap)), true, nil
+	return recordMap, make(map[mftKey]string, len(recordMap)), true, warnings
 }
 
 // usnCSVHeader is the column list for a journal CSV. Enrichment appends the
@@ -386,8 +393,7 @@ func usnCSVHeader(enriched bool) []string {
 }
 
 // walkUSNRecords iterates a $UsnJrnl:$J buffer, calling visit for each record.
-// A nil visit validates the record chain without producing anything, which is
-// how the writer checks a whole journal before committing any of it to the CSV.
+// A nil visit only validates the record chain.
 //
 // The zero check is the journal's own end marker: $J is a sparse file whose
 // unwritten head reads back as zeros, so the first all-zero record header is
@@ -459,20 +465,19 @@ func parseUSNRecordV2(record []byte, recordOffset uint64, drive string, recordMa
 		return row, true
 	}
 
-	parentPath := ""
-	fullPath := ""
-	mftRow := mftRecordRow{}
-	if len(recordMap) > 0 {
-		if _, ok := recordMap[mftKey{Drive: drive, Record: parentRef}]; ok {
-			parentPath = resolveMFTPath(recordMap, pathCache, drive, parentRef)
-		}
-		if existing, ok := recordMap[mftKey{Drive: drive, Record: fileRef}]; ok {
-			mftRow = existing
-			fullPath = resolveMFTPath(recordMap, pathCache, drive, fileRef)
-		}
-	}
-	if fullPath == "" && parentPath != "" {
+	// The path is where the record says the file was: its parent, then its own name.
+	// The MFT's current path answers a different question, and after a rename or a
+	// move it is the wrong one for this row.
+	parentPath, fullPath := "", ""
+	if _, ok := recordMap.referenced(drive, parentRef, parentSeq); ok {
+		parentPath = resolveMFTPath(recordMap, pathCache, drive, parentRef)
 		fullPath = strings.TrimRight(parentPath, `\`) + `\` + fileName
+	}
+	mftRow, ok := recordMap.referenced(drive, fileRef, fileSeq)
+	if !ok {
+		// The entry has been reused, or was never in the table. Blank rather than
+		// false and 0, which would read as facts about this file.
+		return append(append(row, parentPath, fullPath), make([]string, 14)...), true
 	}
 
 	row = append(row,
@@ -564,6 +569,7 @@ var usnReasonFlags = []maskFlag[uint32]{
 	{0x00200000, "STREAM_CHANGE"},
 	{0x00400000, "TRANSACTED_CHANGE"},
 	{0x00800000, "INTEGRITY_CHANGE"},
+	{0x01000000, "DESIRED_STORAGE_CLASS_CHANGE"},
 	{0x80000000, "CLOSE"},
 }
 
@@ -573,6 +579,7 @@ var usnSourceInfoFlags = []maskFlag[uint32]{
 	{0x00000001, "DATA_MANAGEMENT"},
 	{0x00000002, "AUXILIARY_DATA"},
 	{0x00000004, "REPLICATION_MANAGEMENT"},
+	{0x00000008, "CLIENT_REPLICATION_MANAGEMENT"},
 }
 
 func usnSourceInfoString(mask uint32) string { return maskString(mask, usnSourceInfoFlags) }

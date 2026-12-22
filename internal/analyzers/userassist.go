@@ -52,26 +52,12 @@ func (c *userAssistParser) Analyze(ctx context.Context, req module.AnalyzeReques
 		return module.AnalyzeResult{OutputPath: outDir, Error: "no NTUSER.DAT sources found in collected registry output or live registry"}
 	}
 
-	rows := make([]userAssistRow, 0, 256)
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return analyzerError(outDir, err)
-		}
-
-		hive, err := openUserHiveSource(source)
-		if err != nil {
-			continue
-		}
-		sourceRows, err := parseUserAssistFromRoot(hive, source)
-		hive.Close()
-		if err != nil {
-			continue
-		}
-		rows = append(rows, sourceRows...)
+	rows, warnings, err := parseUserHives(ctx, sources, parseUserAssistFromRoot)
+	if err != nil {
+		return analyzerError(outDir, err)
 	}
-
 	if len(rows) == 0 {
-		return module.AnalyzeResult{OutputPath: outDir, Error: "no UserAssist entries parsed"}
+		return noEntries(outDir, "UserAssist", warnings)
 	}
 
 	sort.Slice(rows, func(i, j int) bool {
@@ -100,7 +86,7 @@ func (c *userAssistParser) Analyze(ctx context.Context, req module.AnalyzeReques
 			row.Format,
 		})
 	}
-	return csvResult(outDir, "userassist_entries.csv", []string{
+	return withWarnings(csvResult(outDir, "userassist_entries.csv", []string{
 		"Username",
 		"HiveSource",
 		"GUID",
@@ -112,7 +98,7 @@ func (c *userAssistParser) Analyze(ctx context.Context, req module.AnalyzeReques
 		"LastExecutedUTC",
 		"KeyLastWriteTimestamp",
 		"Format",
-	}, csvRows)
+	}, csvRows), warnings)
 }
 
 func parseUserAssistFromRoot(root registryKey, source userHiveSource) ([]userAssistRow, error) {
@@ -159,13 +145,19 @@ func parseUserAssistFromRoot(root registryKey, source userHiveSource) ([]userAss
 			if !ok {
 				continue
 			}
-			runCount, focusCount, focusTimeMS, lastExec, format := parseUserAssistValue(data)
+			decoded := decodeROT13(valueName)
+			runCount, focusCount, focusTimeMS, lastExec, format := "", "", "", "", "Session"
+			// This one value describes the whole key, in its own layout. Read as a
+			// program's record it gives counts and a time that mean nothing.
+			if decoded != "UEME_CTLSESSION" {
+				runCount, focusCount, focusTimeMS, lastExec, format = parseUserAssistValue(data)
+			}
 			rows = append(rows, userAssistRow{
 				Username:              source.Username,
 				HiveSource:            ternary(source.Live, "LiveNTUSER", source.HiveName),
 				GUID:                  guidName,
 				ValueName:             valueName,
-				DecodedValue:          decodeROT13(valueName),
+				DecodedValue:          decoded,
 				RunCount:              runCount,
 				FocusCount:            focusCount,
 				FocusTimeMS:           focusTimeMS,
@@ -200,15 +192,7 @@ func parseUserAssistValue(data []byte) (runCount, focusCount, focusTimeMS, lastE
 		format = fmt.Sprintf("Unknown(%d)", len(data))
 	}
 
-	if runCount == "" {
-		runCount = "0"
-	}
-	if focusCount == "" {
-		focusCount = "0"
-	}
-	if focusTimeMS == "" {
-		focusTimeMS = "0"
-	}
+	// A count the format does not carry stays blank: zero would say it was measured.
 	// LastExecutedUTC stays blank when the entry has no FILETIME. It used to read
 	// "N/A", which a consumer that binds the column to a date type rejects the
 	// whole file over — see the timestamp invariant in common.go. 41 of the 123

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -13,19 +12,6 @@ import (
 	"github.com/Liuchijang/Tyto/internal/resource"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/reflow/wordwrap"
-)
-
-// Reuses the TUI palette so the table does not read as a foreign UI inside its
-// panel. RenderTerminal only — Render() must stay plain: summary.txt takes no ANSI.
-var (
-	failureHeaderStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("175"))
-	warningHeaderStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("221"))
-	terminalTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("218"))
-	tableBorderStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
-	tableHeaderStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
-	successCellStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("182"))
-	failureCellStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("175"))
-	skippedCellStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("221"))
 )
 
 type SummaryReport struct {
@@ -85,8 +71,9 @@ func NewSummaryReport(outputDir string, startedAt time.Time, totalDuration time.
 	}
 }
 
-func (r SummaryReport) Render() string {
-	infoRows := [][]string{
+// InfoRows are the facts about the run itself, for summary.txt and the TUI alike.
+func (r SummaryReport) InfoRows() [][]string {
+	return [][]string{
 		{"Host", r.Hostname},
 		{"Collector version", r.Version},
 		{"Platform", fmt.Sprintf("%s/%s", r.OS, r.Architecture)},
@@ -94,15 +81,18 @@ func (r SummaryReport) Render() string {
 		{"Finished", r.FinishedAt.Format(time.RFC3339)},
 		{"Host timezone", r.Timezone.String()},
 		{"Output", r.OutputDir},
-		{"Collectors", fmt.Sprintf("%d", r.CollectorsTotal)},
+		{"Modules", fmt.Sprintf("%d", r.CollectorsTotal)},
 		{"Succeeded", fmt.Sprintf("%d", r.SuccessCount)},
 		{"Failed", fmt.Sprintf("%d", r.FailureCount)},
 		{"Skipped", fmt.Sprintf("%d", r.SkippedCount)},
 		{"Workers", r.Workers},
-		{"Timeout per collector", formatTimeout(r.TimeoutPerCollector)},
-		{"Total duration", formatDuration(r.TotalDuration)},
+		{"Timeout per module", formatTimeout(r.TimeoutPerCollector)},
+		{"Total duration", FormatDuration(r.TotalDuration)},
 	}
+}
 
+// Render is summary.txt: plain text, no ANSI. The TUI draws its own from the same report.
+func (r SummaryReport) Render() string {
 	tableRows := make([][]string, 0, len(r.Results))
 	for _, result := range r.Results {
 		tableRows = append(tableRows, []string{
@@ -111,7 +101,7 @@ func (r SummaryReport) Render() string {
 			resultStatus(result),
 			fmt.Sprintf("%d", len(result.FilesCollected)),
 			resource.FormatBytes(module.TotalSize(result.FilesCollected)),
-			formatDuration(result.Duration),
+			FormatDuration(result.Duration),
 			resultErrorBrief(result, 48),
 		})
 	}
@@ -123,7 +113,7 @@ func (r SummaryReport) Render() string {
 	b.WriteString(renderFixedWidthTable(
 		[]string{"Field", "Value"},
 		[]int{23, 33},
-		infoRows,
+		r.InfoRows(),
 	))
 	b.WriteString("\n\n")
 	b.WriteString(renderFixedWidthTable(
@@ -137,8 +127,19 @@ func (r SummaryReport) Render() string {
 		b.WriteString(strings.Repeat("-", len("Failure Details")))
 		b.WriteString("\n")
 		for _, result := range failed {
-			b.WriteString(fmt.Sprintf("! [%s] %s duration=%s\n", result.Category, result.CollectorName, formatDuration(result.Duration)))
-			b.WriteString(wrapText("error: "+sanitizeCell(result.Error), 118, "  "))
+			b.WriteString(fmt.Sprintf("! [%s] %s duration=%s\n", result.Category, result.CollectorName, FormatDuration(result.Duration)))
+			b.WriteString(WrapText("error: "+sanitizeCell(result.Error), 118, "  "))
+			b.WriteString("\n")
+		}
+	}
+	skipped := r.SkippedResults()
+	if len(skipped) > 0 {
+		b.WriteString("\n\nSkipped\n")
+		b.WriteString(strings.Repeat("-", len("Skipped")))
+		b.WriteString("\n")
+		for _, result := range skipped {
+			b.WriteString(fmt.Sprintf("- [%s] %s\n", result.Category, result.CollectorName))
+			b.WriteString(WrapText("reason: "+sanitizeCell(result.Error), 118, "  "))
 			b.WriteString("\n")
 		}
 	}
@@ -148,8 +149,8 @@ func (r SummaryReport) Render() string {
 		b.WriteString(strings.Repeat("-", len("Warnings (succeeded with partial errors)")))
 		b.WriteString("\n")
 		for _, result := range warnings {
-			b.WriteString(fmt.Sprintf("* [%s] %s duration=%s\n", result.Category, result.CollectorName, formatDuration(result.Duration)))
-			b.WriteString(wrapText("warning: "+sanitizeCell(result.Error), 118, "  "))
+			b.WriteString(fmt.Sprintf("* [%s] %s duration=%s\n", result.Category, result.CollectorName, FormatDuration(result.Duration)))
+			b.WriteString(WrapText("warning: "+sanitizeCell(result.Error), 118, "  "))
 			b.WriteString("\n")
 		}
 	}
@@ -161,11 +162,23 @@ func (r SummaryReport) Render() string {
 func (r SummaryReport) FailedResults() []module.Result {
 	var failed []module.Result
 	for _, result := range r.Results {
-		if !result.Success {
+		if !result.Success && !result.Skipped {
 			failed = append(failed, result)
 		}
 	}
 	return failed
+}
+
+// SkippedResults holds the modules that had nothing to do, which is not a failure:
+// the summary's own counters already keep the two apart.
+func (r SummaryReport) SkippedResults() []module.Result {
+	var skipped []module.Result
+	for _, result := range r.Results {
+		if result.Skipped {
+			skipped = append(skipped, result)
+		}
+	}
+	return skipped
 }
 
 func (r SummaryReport) WarningResults() []module.Result {
@@ -178,189 +191,12 @@ func (r SummaryReport) WarningResults() []module.Result {
 	return warnings
 }
 
-func (r SummaryReport) RenderTerminal(width int) string {
-	width = max(width, 12)
-
-	// No "Collection Summary" heading here: the TUI already renders that phase title
-	// directly above this viewport (see CollectionProgressModel.bodyHeaderLines), so
-	// repeating it inside the content printed the same words twice in two styles.
-	var b strings.Builder
-	b.WriteString(renderTerminalInfoTable(r, width))
-	b.WriteString("\n\n")
-	b.WriteString(renderTerminalModulesTable(r.Results, width))
-
-	failed := r.FailedResults()
-	if len(failed) > 0 {
-		b.WriteString("\n\n")
-		b.WriteString(terminalTitleStyle.Render(trimToWidth("Failure Details", width)))
-		b.WriteString("\n")
-		for _, result := range failed {
-			header := fmt.Sprintf("! [%s] %s duration=%s", result.Category, result.CollectorName, formatDuration(result.Duration))
-			b.WriteString(failureHeaderStyle.Render(trimToWidth(header, width)))
-			b.WriteString("\n")
-			b.WriteString(wrapText("error: "+sanitizeCell(result.Error), max(12, width-2), "  "))
-			b.WriteString("\n")
-		}
-	}
-
-	warnings := r.WarningResults()
-	if len(warnings) > 0 {
-		b.WriteString("\n\n")
-		b.WriteString(terminalTitleStyle.Render(trimToWidth("Warnings (succeeded with partial errors)", width)))
-		b.WriteString("\n")
-		for _, result := range warnings {
-			header := fmt.Sprintf("* [%s] %s duration=%s", result.Category, result.CollectorName, formatDuration(result.Duration))
-			b.WriteString(warningHeaderStyle.Render(trimToWidth(header, width)))
-			b.WriteString("\n")
-			b.WriteString(wrapText("warning: "+sanitizeCell(result.Error), max(12, width-2), "  "))
-			b.WriteString("\n")
-		}
-	}
-
-	return lipgloss.NewStyle().Width(width).Render(strings.TrimRight(b.String(), "\n"))
-}
-
 func WriteSummary(outputDir string, report SummaryReport) error {
 	summaryPath := filepath.Join(outputDir, "summary.txt")
 	if err := os.WriteFile(summaryPath, []byte(report.Render()), 0o644); err != nil {
 		return fmt.Errorf("write summary.txt: %w", err)
 	}
 	return nil
-}
-
-func renderTerminalInfoTable(report SummaryReport, width int) string {
-	rows := [][]string{
-		{"Host", report.Hostname},
-		{"Collector version", report.Version},
-		{"Platform", fmt.Sprintf("%s/%s", report.OS, report.Architecture)},
-		{"Started", report.StartedAt.Format(time.RFC3339)},
-		{"Finished", report.FinishedAt.Format(time.RFC3339)},
-		{"Host timezone", report.Timezone.String()},
-		{"Output", report.OutputDir},
-		{"Collectors", fmt.Sprintf("%d", report.CollectorsTotal)},
-		{"Succeeded", fmt.Sprintf("%d", report.SuccessCount)},
-		{"Failed", fmt.Sprintf("%d", report.FailureCount)},
-		{"Skipped", fmt.Sprintf("%d", report.SkippedCount)},
-		{"Workers", report.Workers},
-		{"Timeout per collector", formatTimeout(report.TimeoutPerCollector)},
-		{"Total duration", formatDuration(report.TotalDuration)},
-	}
-
-	if width < 23 {
-		compactRows := make([][]string, 0, len(rows))
-		for _, row := range rows {
-			compactRows = append(compactRows, []string{row[0] + ": " + row[1]})
-		}
-		return renderStyledTable([]string{"Info"}, []int{max(1, width-4)}, compactRows, -1)
-	}
-
-	fieldWidth := min(max((width-7)/3, 6), 18)
-	valueWidth := max(10, width-7-fieldWidth)
-	return renderStyledTable([]string{"Field", "Value"}, []int{fieldWidth, valueWidth}, rows, -1)
-}
-
-// flexColumn marks the one column that absorbs the leftover width.
-const flexColumn = -1
-
-// modulesLayouts are ordered widest-first; the first layout that fits the terminal
-// wins. Each drops whichever columns no longer earn their space.
-var modulesLayouts = []struct {
-	minWidth  int
-	headers   []string
-	widths    []int
-	statusCol int
-	cells     func(module.Result) []string
-}{
-	{
-		minWidth:  95,
-		headers:   []string{"Category", "Module", "Status", "Files", "Size", "Duration", "Error"},
-		widths:    []int{10, 16, 8, 5, 10, 8, flexColumn},
-		statusCol: 2,
-		cells: func(r module.Result) []string {
-			return []string{r.Category, r.CollectorName, resultStatus(r), fileCount(r), fileSize(r), formatDuration(r.Duration), resultError(r)}
-		},
-	},
-	{
-		minWidth:  76,
-		headers:   []string{"Category", "Module", "Status", "Files", "Size", "Duration"},
-		widths:    []int{10, 16, 8, 5, 10, flexColumn},
-		statusCol: 2,
-		cells: func(r module.Result) []string {
-			return []string{r.Category, r.CollectorName, resultStatus(r), fileCount(r), fileSize(r), formatDuration(r.Duration)}
-		},
-	},
-	{
-		minWidth:  54,
-		headers:   []string{"Collector", "Status", "Files", "Duration"},
-		widths:    []int{16, 10, 7, flexColumn},
-		statusCol: 1,
-		cells: func(r module.Result) []string {
-			return []string{collectorLabel(r), resultStatus(r), fileCount(r), formatDuration(r.Duration)}
-		},
-	},
-	{
-		minWidth:  38,
-		headers:   []string{"Collector", "Status", "Duration"},
-		widths:    []int{12, 8, flexColumn},
-		statusCol: 1,
-		cells: func(r module.Result) []string {
-			return []string{collectorLabel(r), resultStatus(r), formatDuration(r.Duration)}
-		},
-	},
-	{
-		minWidth:  23,
-		headers:   []string{"Collector", "Status"},
-		widths:    []int{8, flexColumn},
-		statusCol: 1,
-		cells: func(r module.Result) []string {
-			return []string{collectorLabel(r), resultStatus(r)}
-		},
-	},
-	{
-		minWidth:  0,
-		headers:   []string{"Collector"},
-		widths:    []int{flexColumn},
-		statusCol: -1,
-		cells: func(r module.Result) []string {
-			return []string{collectorLabel(r) + " " + resultStatus(r)}
-		},
-	},
-}
-
-func collectorLabel(r module.Result) string {
-	return fmt.Sprintf("[%s] %s", r.Category, r.CollectorName)
-}
-
-func fileCount(r module.Result) string {
-	return strconv.Itoa(len(r.FilesCollected))
-}
-
-func fileSize(r module.Result) string {
-	return resource.FormatBytes(module.TotalSize(r.FilesCollected))
-}
-
-func renderTerminalModulesTable(results []module.Result, width int) string {
-	layout := modulesLayouts[len(modulesLayouts)-1]
-	for _, candidate := range modulesLayouts {
-		if width >= candidate.minWidth {
-			layout = candidate
-			break
-		}
-	}
-
-	widths := append([]int(nil), layout.widths...)
-	for i, w := range widths {
-		if w == flexColumn {
-			widths[i] = 0
-			widths[i] = max(8, width-tableWidth(widths))
-		}
-	}
-
-	rows := make([][]string, 0, len(results))
-	for _, result := range results {
-		rows = append(rows, layout.cells(result))
-	}
-	return renderStyledTable(layout.headers, widths, rows, layout.statusCol)
 }
 
 func resultStatus(result module.Result) string {
@@ -376,83 +212,11 @@ func resultStatus(result module.Result) string {
 	return "FAILED"
 }
 
-func resultError(result module.Result) string {
-	if result.Error == "" {
-		return "-"
-	}
-	return sanitizeCell(result.Error)
-}
-
 func resultErrorBrief(result module.Result, width int) string {
 	if result.Error == "" {
 		return "-"
 	}
 	return trimToWidth(sanitizeCell(result.Error), width)
-}
-
-// Styles are applied after each cell is trimmed and padded so the ANSI escapes
-// cannot disturb column alignment. statusCol < 0 disables cell coloring.
-func renderStyledTable(headers []string, widths []int, rows [][]string, statusCol int) string {
-	plain := func(int, string) lipgloss.Style { return lipgloss.NewStyle() }
-	cellStyle := plain
-	if statusCol >= 0 {
-		cellStyle = func(col int, value string) lipgloss.Style {
-			if col == statusCol {
-				return statusCellStyle(value)
-			}
-			return lipgloss.NewStyle()
-		}
-	}
-
-	var b strings.Builder
-	border := tableBorderStyle.Render(tableBorder(widths))
-	b.WriteString(border)
-	b.WriteString("\n")
-	b.WriteString(styledTableRow(headers, widths, func(int, string) lipgloss.Style { return tableHeaderStyle }))
-	b.WriteString("\n")
-	b.WriteString(border)
-	b.WriteString("\n")
-	for _, row := range rows {
-		b.WriteString(styledTableRow(row, widths, cellStyle))
-		b.WriteString("\n")
-	}
-	b.WriteString(border)
-	return b.String()
-}
-
-func styledTableRow(values []string, widths []int, style func(col int, value string) lipgloss.Style) string {
-	var b strings.Builder
-	pipe := tableBorderStyle.Render("|")
-	b.WriteString(pipe)
-	for idx, width := range widths {
-		value := ""
-		if idx < len(values) {
-			value = trimToWidth(sanitizeCell(values[idx]), width)
-		}
-		padding := width - lipgloss.Width(value)
-		if padding < 0 {
-			padding = 0
-		}
-		b.WriteString(" ")
-		b.WriteString(style(idx, value).Render(value))
-		b.WriteString(strings.Repeat(" ", padding))
-		b.WriteString(" ")
-		b.WriteString(pipe)
-	}
-	return b.String()
-}
-
-func statusCellStyle(value string) lipgloss.Style {
-	switch strings.ToUpper(strings.TrimSpace(value)) {
-	case "SUCCESS":
-		return successCellStyle
-	case "FAILED":
-		return failureCellStyle
-	case "SKIPPED":
-		return skippedCellStyle
-	default:
-		return lipgloss.NewStyle()
-	}
 }
 
 func renderFixedWidthTable(headers []string, widths []int, rows [][]string) string {
@@ -502,14 +266,6 @@ func tableRowFixed(values []string, widths []int) string {
 	return b.String()
 }
 
-func tableWidth(widths []int) int {
-	total := 1
-	for _, width := range widths {
-		total += width + 3
-	}
-	return total
-}
-
 func sanitizeCell(value string) string {
 	value = strings.ReplaceAll(value, "\r", " ")
 	value = strings.ReplaceAll(value, "\n", " ")
@@ -520,7 +276,8 @@ func sanitizeCell(value string) string {
 	return value
 }
 
-func formatDuration(d time.Duration) string {
+// FormatDuration keeps milliseconds below a second and one decimal above it.
+func FormatDuration(d time.Duration) string {
 	if d <= 0 {
 		return "0s"
 	}
@@ -537,7 +294,8 @@ func formatTimeout(d time.Duration) string {
 	return d.String()
 }
 
-func wrapText(value string, width int, indent string) string {
+// WrapText folds value to width, every line starting with indent.
+func WrapText(value string, width int, indent string) string {
 	value = sanitizeCell(value)
 	if width <= len(indent)+8 {
 		return indent + value

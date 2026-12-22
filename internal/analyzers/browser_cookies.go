@@ -2,7 +2,9 @@ package analyzers
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"slices"
 
 	"github.com/Liuchijang/Tyto/internal/module"
 )
@@ -24,6 +26,41 @@ var cookieSameSite = map[int64]string{
 	0:  "None",
 	1:  "Lax",
 	2:  "Strict",
+}
+
+// firefoxSameSite is Firefox's nsICookie value. 256 marks a cookie that was set
+// without the attribute.
+var firefoxSameSite = map[int64]string{
+	0:   "None",
+	1:   "Lax",
+	2:   "Strict",
+	256: "Unset",
+}
+
+// firefoxExpiryMillisSchema is the cookies.sqlite schema version from which
+// expiry is in milliseconds; the migration multiplies the old seconds by 1000.
+const firefoxExpiryMillisSchema = 16
+
+// adaptFirefoxCookies picks the unit of expiry from the schema version. The size
+// of the number cannot: a cookie set to expire in the year 9999 is ordinary, and
+// its seconds overlap with present-day milliseconds.
+func adaptFirefoxCookies(ctx context.Context, db *sql.DB, table browserTable) (browserTable, error) {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return table, fmt.Errorf("read the cookie schema version: %w", err)
+	}
+	if version < firefoxExpiryMillisSchema {
+		return table, nil
+	}
+	table.columns = slices.Clone(table.columns)
+	for i, column := range table.columns {
+		if column.source == "expiry" {
+			table.columns[i] = namedColumn(column.source, column.header, func(value any) string {
+				return firefoxMillisString(browserInt(value))
+			})
+		}
+	}
+	return table, nil
 }
 
 // cookiePriority is Chromium's CookiePriority, which decides eviction order.
@@ -76,7 +113,7 @@ var chromiumCookiesTable = browserTable{
 		rawColumn("is_same_party"),
 		// Plaintext on very old profiles and on Linux without a keyring.
 		rawColumn("value"),
-		rawColumn("encrypted_value"),
+		secretColumn("encrypted_value"),
 		encryptionStateColumn("encrypted_value", "ValueEncryption"),
 	},
 }
@@ -85,6 +122,7 @@ var chromiumCookiesTable = browserTable{
 var firefoxCookiesTable = browserTable{
 	name:    "moz_cookies",
 	orderBy: "creationTime",
+	adapt:   adaptFirefoxCookies,
 	columns: []browserColumn{
 		rawColumn("host"),
 		rawColumn("name"),
@@ -96,12 +134,12 @@ var firefoxCookiesTable = browserTable{
 		namedColumn("lastAccessed", "LastAccessedUTC", func(value any) string {
 			return firefoxTimeString(browserInt(value))
 		}),
-		// expiry is seconds here while the other two are microseconds.
+		// Seconds, or milliseconds on a newer schema: see adaptFirefoxCookies.
 		unixSecondsColumn("expiry", "ExpiresUTC"),
 		boolColumn("isSecure", "IsSecure"),
 		boolColumn("isHttpOnly", "IsHttpOnly"),
 		rawColumn("sameSite"),
-		enumColumn("sameSite", "SameSiteResolved", cookieSameSite),
+		enumColumn("sameSite", "SameSiteResolved", firefoxSameSite),
 		rawColumn("originAttributes"),
 	},
 }

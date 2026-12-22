@@ -18,7 +18,7 @@ const (
 	// which reads as a file at the root of the namespace rather than as one two
 	// levels down.
 	classShellFolder = 0x2E
-	classVolume      = 0x2F
+	classVolume      = 0x20
 	classFileEntry   = 0x30
 	classFileMask    = 0x70
 	// classURI is a link to an address rather than to a file. It is what a
@@ -26,6 +26,18 @@ const (
 	// the identifier of the Internet shell folder it hangs under: 64 of 278 links
 	// on one real host, every one of which had the address in its bytes.
 	classURI = 0x61
+	// classControlPanel is an applet, by identifier.
+	classControlPanel = 0x71
+	// classDelegate wraps a file entry for a folder shown somewhere other than where
+	// it lives. Dropping it loses a component: "C:\Users\x\Local" for a path that
+	// goes through AppData.
+	classDelegate = 0x74
+	classNetwork  = 0x40
+
+	// A root folder item can carry one of these in place of an identifier.
+	rootDriveSignature        = 0xF5A6B710
+	rootPropertyViewSignature = 0x23A3DFD5
+	delegateSignature         = 0x46534643 // "CFSF"
 
 	// fileEntryUnicode marks a file entry whose primary name is UTF-16 rather
 	// than a single-byte string.
@@ -135,7 +147,7 @@ func (f *File) parseIDList(list []byte) {
 // simply put one between every pair.
 func joinSegments(segments []string) string {
 	for i := len(segments) - 1; i >= 0; i-- {
-		if isDriveRoot(segments[i]) || isAddress(segments[i]) {
+		if isDriveRoot(segments[i]) || isAddress(segments[i]) || strings.HasPrefix(segments[i], `\\`) {
 			segments = segments[i:]
 			break
 		}
@@ -167,28 +179,54 @@ func isDriveRoot(segment string) bool {
 func (f *File) parseShellItem(item []byte) string {
 	class := item[itemClassOffset]
 	switch {
+	case class == classRootFolder && len(item) >= 16 && binary.LittleEndian.Uint32(item[6:]) == rootDriveSignature:
+		return trimNUL(string(item[13:]))
+
+	case class == classRootFolder && len(item) >= 10 && binary.LittleEndian.Uint32(item[6:]) == rootPropertyViewSignature:
+		f.Warnings = append(f.Warnings, "a property view in the target ID list was not decoded")
+		return ""
+
 	case class == classRootFolder, class == classShellFolder:
 		// The identifier sits after the class byte and a sort-order byte.
 		if len(item) < 4+16 {
-			return ""
+			break
 		}
-		id := winguid.At(item, 4).String()
-		if name, ok := shellFolderNames[id]; ok {
-			return name
-		}
-		return "{" + id + "}"
+		return shellFolderName(item, 4)
 
-	case class == classVolume:
+	case class == classControlPanel && len(item) >= 14+16:
+		return shellFolderName(item, 14)
+
+	case class&classFileMask == classVolume:
 		// A drive letter, stored with its trailing separator: "C:\".
 		return trimNUL(string(item[3:]))
+
+	case class&classFileMask == classNetwork && len(item) > 5:
+		// A server or a share, by its UNC name.
+		if name := trimNUL(string(item[5:])); strings.HasPrefix(name, `\\`) {
+			return name
+		}
+
+	case class == classDelegate && len(item) > 12 && binary.LittleEndian.Uint32(item[6:]) == delegateSignature:
+		// The wrapped entry starts at 10, size field included, but the offset of its
+		// extension block is still counted from the start of the wrapper.
+		return f.parseFileEntry(item, 10)
 
 	case class == classURI:
 		return uriOf(item)
 
 	case class&classFileMask == classFileEntry:
-		return f.parseFileEntry(item)
+		return f.parseFileEntry(item, 0)
 	}
+	f.Warnings = append(f.Warnings, fmt.Sprintf("shell item of class 0x%02X was not decoded, so TargetIDPath lacks a component", class))
 	return ""
+}
+
+func shellFolderName(item []byte, at int) string {
+	id := winguid.At(item, at).String()
+	if name, ok := shellFolderNames[id]; ok {
+		return name
+	}
+	return "{" + id + "}"
 }
 
 // uriOf reads the address out of a URI shell item.
@@ -216,8 +254,9 @@ func uriOf(item []byte) string {
 // The long name is preferred over the primary one: the primary is the 8.3 name
 // on a volume that generates them, so a path built from it reads "PROGRA~1"
 // where the target was "Program Files".
-func (f *File) parseFileEntry(item []byte) string {
-	if len(item) <= itemPrimaryNameOffset {
+func (f *File) parseFileEntry(item []byte, base int) string {
+	nameOffset := base + itemPrimaryNameOffset
+	if len(item) <= nameOffset {
 		return ""
 	}
 
@@ -232,17 +271,17 @@ func (f *File) parseFileEntry(item []byte) string {
 	f.MFTEntryNumber, f.MFTSequenceNumber, f.HasMFTReference = 0, 0, false
 
 	name := ""
-	if item[itemClassOffset]&fileEntryUnicode != 0 {
-		name = decodeUTF16(item[itemPrimaryNameOffset:])
+	if item[base+itemClassOffset]&fileEntryUnicode != 0 {
+		name = decodeUTF16(item[nameOffset:])
 	} else {
-		name = trimNUL(string(item[itemPrimaryNameOffset:]))
+		name = trimNUL(string(item[nameOffset:]))
 	}
 
 	// The last two bytes of the item are the offset of its first extension block,
 	// which is how the block is found without having to know how long the name
 	// before it was.
 	extensionOffset := int(binary.LittleEndian.Uint16(item[len(item)-2:]))
-	if extensionOffset < itemPrimaryNameOffset || extensionOffset+8 > len(item) {
+	if extensionOffset < nameOffset || extensionOffset+8 > len(item) {
 		return name
 	}
 	block := item[extensionOffset:]

@@ -1,6 +1,7 @@
 package analyzers
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -25,6 +26,9 @@ type browserTable struct {
 	name    string
 	columns []browserColumn
 	orderBy string
+	// adapt adjusts the table to the database it is read from, for a column whose
+	// meaning (not its presence) depends on the schema version.
+	adapt func(ctx context.Context, db *sql.DB, table browserTable) (browserTable, error)
 }
 
 // browserColumn is one CSV column. Several may read the same SQLite column: that
@@ -34,6 +38,8 @@ type browserColumn struct {
 	source string
 	header string
 	render func(value any) string
+	// blob reads the column's bytes whatever type SQLite stored them under.
+	blob bool
 }
 
 func rawColumn(source string) browserColumn {
@@ -51,8 +57,15 @@ func chromiumTimeColumn(source, header string) browserColumn {
 	})
 }
 
-// unixSecondsColumn renders a plain Unix-epoch seconds value, which is what the
-// Media History database stores.
+// chromiumSecondsColumn renders seconds since 1601, which is what the Media
+// History database stores (base::Time::ToDeltaSinceWindowsEpoch().InSeconds()).
+func chromiumSecondsColumn(source, header string) browserColumn {
+	return namedColumn(source, header, func(value any) string {
+		return chromiumTimeString(browserInt(value) * 1_000_000)
+	})
+}
+
+// unixSecondsColumn renders a plain Unix-epoch seconds value.
 func unixSecondsColumn(source, header string) browserColumn {
 	return namedColumn(source, header, func(value any) string {
 		seconds := browserInt(value)
@@ -104,6 +117,11 @@ func (t browserTable) stream(ctx context.Context, db *sql.DB, emit func([]string
 	if err != nil || len(present) == 0 {
 		return false, err
 	}
+	if t.adapt != nil {
+		if t, err = t.adapt(ctx, db, t); err != nil {
+			return false, err
+		}
+	}
 
 	// One SELECT entry per distinct source column, remembering where each landed
 	// so several output columns can read the same value.
@@ -117,7 +135,11 @@ func (t browserTable) stream(ctx context.Context, db *sql.DB, emit func([]string
 			continue
 		}
 		position[column.source] = len(selected)
-		selected = append(selected, `"`+column.source+`"`)
+		expression := `"` + column.source + `"`
+		if column.blob {
+			expression = `CAST(` + expression + ` AS BLOB)`
+		}
+		selected = append(selected, expression)
 	}
 	if len(selected) == 0 {
 		return false, fmt.Errorf("table %s has none of the expected columns", t.name)
@@ -219,18 +241,18 @@ func browserInt(value any) int64 {
 //     elevated system service tied to the machine, so the value is effectively
 //     unrecoverable away from the original host — worth knowing before spending
 //     time on it.
-//   - Anything else with content is a pre-Chrome-80 profile, or Linux with no
-//     keyring, where the value was never encrypted at all.
+//   - A bare DPAPI blob is a value saved before Chrome 80, protected directly by
+//     the user's DPAPI master key with no key in Local State.
+//
+// Anything else is reported as unknown. It used to be called plaintext, which is
+// a claim about the evidence that nothing in the bytes supports.
 func browserEncryptionState(value any) string {
-	raw, ok := value.([]byte)
-	if !ok {
-		if text, isText := value.(string); isText && text != "" {
-			return "Plaintext"
-		}
-		return ""
-	}
+	raw := browserBytes(value)
 	if len(raw) == 0 {
 		return ""
+	}
+	if bytes.HasPrefix(raw, dpapiBlobHeader) {
+		return "Encrypted (DPAPI)"
 	}
 	if len(raw) >= 3 {
 		switch string(raw[:3]) {
@@ -242,12 +264,38 @@ func browserEncryptionState(value any) string {
 			return "Encrypted (v20, App-Bound; host-locked)"
 		}
 	}
-	return "Plaintext"
+	return "Unknown"
+}
+
+// dpapiBlobHeader is a DPAPI blob's version and the start of its provider GUID.
+var dpapiBlobHeader = []byte{0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF}
+
+// browserBytes returns a value's bytes, or nothing for a value that has none.
+func browserBytes(value any) []byte {
+	switch typed := value.(type) {
+	case []byte:
+		return typed
+	case string:
+		return []byte(typed)
+	default:
+		return nil
+	}
 }
 
 // encryptionStateColumn reports what wraps a secret, beside the secret itself.
 func encryptionStateColumn(source, header string) browserColumn {
-	return namedColumn(source, header, browserEncryptionState)
+	return browserColumn{source: source, header: header, render: browserEncryptionState, blob: true}
+}
+
+// secretColumn renders a stored secret as hex.
+//
+// The storage type cannot decide this. Chrome writes the same ciphertext as TEXT
+// on some builds (388 of 919 cookies in one collected store), and printed as text
+// it loses every byte that is not valid UTF-8.
+func secretColumn(source string) browserColumn {
+	return browserColumn{source: source, header: source, blob: true, render: func(value any) string {
+		return hex.EncodeToString(browserBytes(value))
+	}}
 }
 
 // renderBrowserValue formats a value with no interpretation attached. A BLOB is

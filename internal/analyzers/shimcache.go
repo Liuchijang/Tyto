@@ -24,6 +24,8 @@ type shimCacheSource struct {
 	Data        []byte
 	FormatPath  string
 	RegistryKey string
+	// Pending marks a hive with unreplayed transactions.
+	Pending bool
 }
 
 type shimCacheRow struct {
@@ -89,6 +91,9 @@ func (c *shimCacheParser) Analyze(ctx context.Context, req module.AnalyzeRequest
 			return analyzerError(outDir, err)
 		}
 
+		if source.Pending {
+			parseErrors = append(parseErrors, source.RegistryKey+": "+dirtyHiveWarning)
+		}
 		data := source.Data
 		if len(data) == 0 {
 			parseErrors = append(parseErrors, fmt.Sprintf("%s: empty source data", source.RegistryKey))
@@ -97,8 +102,7 @@ func (c *shimCacheParser) Analyze(ctx context.Context, req module.AnalyzeRequest
 
 		parsed, err := parseShimCache(data, source)
 		if err != nil {
-			parseErrors = append(parseErrors, fmt.Sprintf("%s: parse %v", source.RegistryKey, err))
-			continue
+			parseErrors = append(parseErrors, fmt.Sprintf("%s: %v", source.RegistryKey, err))
 		}
 		for _, row := range parsed {
 			row = normalizeShimCacheRow(row)
@@ -137,7 +141,7 @@ func (c *shimCacheParser) Analyze(ctx context.Context, req module.AnalyzeRequest
 			fmt.Sprintf("%d", row.EntryPosition),
 		})
 	}
-	return csvResult(outDir, "shimcache_entries.csv", []string{
+	return withWarnings(csvResult(outDir, "shimcache_entries.csv", []string{
 		"LastModifiedUTC",
 		"LastUpdateUTC",
 		"Path",
@@ -146,7 +150,7 @@ func (c *shimCacheParser) Analyze(ctx context.Context, req module.AnalyzeRequest
 		"ControlSet",
 		"Format",
 		"EntryPosition",
-	}, csvRows)
+	}, csvRows), parseErrors)
 }
 
 // loadShimCacheSources reads ShimCache from the run's collected SYSTEM hive, or
@@ -203,7 +207,11 @@ func loadShimCacheSourcesFromHive(hivePath string) ([]shimCacheSource, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read SYSTEM hive: %w", err)
 	}
-	return loadShimCacheSourcesFromRoot(hiveShimRoot{hive}, `SYSTEM`)
+	sources, err := loadShimCacheSourcesFromRoot(hiveShimRoot{hive}, `SYSTEM`)
+	for i := range sources {
+		sources[i].Pending = hive.Dirty()
+	}
+	return sources, err
 }
 
 // shimCacheRoot is what the control-set walk below needs from a registry root, so
@@ -307,16 +315,16 @@ func parseShimCache(data []byte, source shimCacheSource) ([]shimCacheRow, error)
 	}
 
 	if len(data) > shimStatsWin10Cu+4 && string(data[shimStatsWin10Cu:shimStatsWin10Cu+4]) == shimTagWin10 {
-		return parseWin10ShimEntries(data, shimStatsWin10Cu, "Windows10+", source), nil
+		return parseWin10ShimEntries(data, shimStatsWin10Cu, "Windows10+", source)
 	}
 	if len(data) > shimStatsWin10+4 && string(data[shimStatsWin10:shimStatsWin10+4]) == shimTagWin10 {
-		return parseWin10ShimEntries(data, shimStatsWin10, "Windows10", source), nil
+		return parseWin10ShimEntries(data, shimStatsWin10, "Windows10", source)
 	}
 	if len(data) > shimStatsWin8+4 && string(data[shimStatsWin8:shimStatsWin8+4]) == shimTagWin81 {
-		return parseWin8ShimEntries(data, shimStatsWin8, "Windows8.1", source), nil
+		return parseWin8ShimEntries(data, shimStatsWin8, "Windows8.1", source)
 	}
 	if len(data) > shimStatsWin8+4 && string(data[shimStatsWin8:shimStatsWin8+4]) == shimTagWin8 {
-		return parseWin8ShimEntries(data, shimStatsWin8, "Windows8", source), nil
+		return parseWin8ShimEntries(data, shimStatsWin8, "Windows8", source)
 	}
 
 	magic := binary.LittleEndian.Uint32(data[:4])
@@ -325,16 +333,16 @@ func parseShimCache(data []byte, source shimCacheSource) ([]shimCacheRow, error)
 		rows32, score32 := parseLegacyNt61Entries(data, true, source)
 		rows64, score64 := parseLegacyNt61Entries(data, false, source)
 		if score64 > score32 {
-			return rows64, nil
+			rows32 = rows64
 		}
-		return rows32, nil
+		return rows32, legacyShimShortfall(data, len(rows32))
 	case shimMagicNt52:
 		rows32, score32 := parseLegacyNt52Entries(data, true, source)
 		rows64, score64 := parseLegacyNt52Entries(data, false, source)
 		if score64 > score32 {
-			return rows64, nil
+			rows32 = rows64
 		}
-		return rows32, nil
+		return rows32, legacyShimShortfall(data, len(rows32))
 	case shimMagicXP32:
 		return nil, fmt.Errorf("Windows XP ShimCache format is not supported yet")
 	default:
@@ -342,7 +350,13 @@ func parseShimCache(data []byte, source shimCacheSource) ([]shimCacheRow, error)
 	}
 }
 
-func parseWin10ShimEntries(data []byte, statsSize int, format string, source shimCacheSource) []shimCacheRow {
+// shimTruncated says how much of the cache was left when an entry would not decode.
+// Entries have no index, so everything after it is out of reach.
+func shimTruncated(rows []shimCacheRow, offset, size int) error {
+	return fmt.Errorf("stopped after %d entries with %d of %d bytes unread", len(rows), size-offset, size)
+}
+
+func parseWin10ShimEntries(data []byte, statsSize int, format string, source shimCacheSource) ([]shimCacheRow, error) {
 	cacheData := data[statsSize:]
 	rows := make([]shimCacheRow, 0, 128)
 	offset := 0
@@ -351,22 +365,22 @@ func parseWin10ShimEntries(data []byte, statsSize int, format string, source shi
 	for offset+12 <= len(cacheData) {
 		tag := string(cacheData[offset : offset+4])
 		if tag != shimTagWin10 {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		entryLen := int(binary.LittleEndian.Uint32(cacheData[offset+8 : offset+12]))
 		if entryLen <= 0 || offset+12+entryLen > len(cacheData) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		entry := cacheData[offset+12 : offset+12+entryLen]
 		if len(entry) < 14 {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		pathLen := int(binary.LittleEndian.Uint16(entry[0:2]))
 		if 2+pathLen+12 > len(entry) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		path := ntfs.UTF16String(entry[2 : 2+pathLen])
@@ -375,12 +389,12 @@ func parseWin10ShimEntries(data []byte, statsSize int, format string, source shi
 		cursor += 8
 
 		if cursor+4 > len(entry) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 		dataLen := int(binary.LittleEndian.Uint32(entry[cursor : cursor+4]))
 		cursor += 4
 		if cursor+dataLen > len(entry) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		rows = append(rows, shimCacheRow{
@@ -397,10 +411,10 @@ func parseWin10ShimEntries(data []byte, statsSize int, format string, source shi
 		offset += 12 + entryLen
 	}
 
-	return rows
+	return rows, nil
 }
 
-func parseWin8ShimEntries(data []byte, statsSize int, format string, source shimCacheSource) []shimCacheRow {
+func parseWin8ShimEntries(data []byte, statsSize int, format string, source shimCacheSource) ([]shimCacheRow, error) {
 	cacheData := data[statsSize:]
 	rows := make([]shimCacheRow, 0, 128)
 	offset := 0
@@ -409,22 +423,22 @@ func parseWin8ShimEntries(data []byte, statsSize int, format string, source shim
 	for offset+12 <= len(cacheData) {
 		tag := string(cacheData[offset : offset+4])
 		if tag != shimTagWin8 && tag != shimTagWin81 {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		entryLen := int(binary.LittleEndian.Uint32(cacheData[offset+8 : offset+12]))
 		if entryLen <= 0 || offset+12+entryLen > len(cacheData) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		entry := cacheData[offset+12 : offset+12+entryLen]
 		if len(entry) < 4 {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		pathLen := int(binary.LittleEndian.Uint16(entry[0:2]))
 		if 2+pathLen+2 > len(entry) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		path := ntfs.UTF16String(entry[2 : 2+pathLen])
@@ -432,7 +446,7 @@ func parseWin8ShimEntries(data []byte, statsSize int, format string, source shim
 		packageLen := int(binary.LittleEndian.Uint16(entry[cursor : cursor+2]))
 		cursor += 2
 		if cursor+packageLen+20 > len(entry) {
-			break
+			return rows, shimTruncated(rows, offset, len(cacheData))
 		}
 
 		cursor += packageLen
@@ -458,7 +472,18 @@ func parseWin8ShimEntries(data []byte, statsSize int, format string, source shim
 		offset += 12 + entryLen
 	}
 
-	return rows
+	return rows, nil
+}
+
+// legacyShimShortfall compares what was read against the count in the header.
+func legacyShimShortfall(data []byte, read int) error {
+	if len(data) < 8 {
+		return fmt.Errorf("cache header is truncated")
+	}
+	if declared := binary.LittleEndian.Uint32(data[4:8]); int64(declared) > int64(read) {
+		return fmt.Errorf("%d of %d declared entries could be read", read, declared)
+	}
+	return nil
 }
 
 func parseLegacyNt61Entries(data []byte, is32Bit bool, source shimCacheSource) ([]shimCacheRow, int) {
@@ -545,6 +570,7 @@ func parseLegacyNt52Entries(data []byte, is32Bit bool, source shimCacheSource) (
 	flagLike := 0
 
 	type candidate struct {
+		index   int
 		lastMod string
 		path    string
 		sizeLo  uint32
@@ -591,6 +617,7 @@ func parseLegacyNt52Entries(data []byte, is32Bit bool, source shimCacheSource) (
 		}
 
 		candidates = append(candidates, candidate{
+			index:   i,
 			lastMod: formatFiletimeParts(low, high, ""),
 			path:    strings.ReplaceAll(path, `\??\`, ""),
 			sizeLo:  sizeLo,
@@ -599,7 +626,7 @@ func parseLegacyNt52Entries(data []byte, is32Bit bool, source shimCacheSource) (
 	}
 
 	useFileSize := sizeLike > flagLike
-	for i, item := range candidates {
+	for _, item := range candidates {
 		row := shimCacheRow{
 			LastModifiedUTC: item.lastMod,
 			Path:            item.path,
@@ -607,7 +634,7 @@ func parseLegacyNt52Entries(data []byte, is32Bit bool, source shimCacheSource) (
 			ExecFlag:        shimNotAvailable,
 			ControlSet:      source.ControlSet,
 			Format:          ternary(is32Bit, "Vista/2003-32", "Vista/2003-64"),
-			EntryPosition:   i,
+			EntryPosition:   item.index,
 		}
 		if useFileSize {
 			size := (uint64(item.sizeHi) << 32) | uint64(item.sizeLo)

@@ -54,3 +54,30 @@ func profilesDirectoryFromRegistry() string {
 	// variable that may be missing from the environment.
 	return ExpandEnv(value)
 }
+
+// profileListPaths returns every profile directory Windows has on record.
+func profileListPaths() []string {
+	key, err := winreg.OpenKey(winreg.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, winreg.READ)
+	if err != nil {
+		return nil
+	}
+	defer key.Close()
+
+	sids, err := key.ReadSubKeyNames(-1)
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, sid := range sids {
+		profile, err := winreg.OpenKey(key, sid, winreg.READ)
+		if err != nil {
+			continue
+		}
+		path, _, err := profile.GetStringValue("ProfileImagePath")
+		profile.Close()
+		if err == nil && path != "" {
+			paths = append(paths, ExpandEnv(path))
+		}
+	}
+	return paths
+}

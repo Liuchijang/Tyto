@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -176,9 +177,7 @@ func ParseAutomatic(data []byte, appID string) (*Automatic, error) {
 		return nil, fmt.Errorf("read DestList: %w", err)
 	}
 	if !found || len(destList) == 0 {
-		for name := range unused {
-			auto.OrphanStreams = append(auto.OrphanStreams, name)
-		}
+		auto.setOrphans(unused)
 		return auto, nil
 	}
 	if len(destList) < destListHeaderSize {
@@ -212,11 +211,27 @@ func ParseAutomatic(data []byte, appID string) (*Automatic, error) {
 			delete(unused, key)
 		}
 	}
-	for name := range unused {
-		auto.OrphanStreams = append(auto.OrphanStreams, name)
-	}
-
+	auto.setOrphans(unused)
 	return auto, nil
+}
+
+// setOrphans sorts out the streams no entry claimed. Only a stream named by an entry
+// number can be a link the DestList lost; version 6 files carry one more, by another
+// name, in every file, and counting it made each of 33 look damaged.
+func (a *Automatic) setOrphans(unused map[string]bool) {
+	var others []string
+	for name := range unused {
+		if _, err := strconv.ParseUint(name, 16, 32); err == nil {
+			a.OrphanStreams = append(a.OrphanStreams, name)
+		} else {
+			others = append(others, name)
+		}
+	}
+	sort.Strings(a.OrphanStreams)
+	sort.Strings(others)
+	if len(others) > 0 {
+		a.Warnings = append(a.Warnings, "other streams present: "+strings.Join(others, ", "))
+	}
 }
 
 // appendEntries walks the variable-length entry records.

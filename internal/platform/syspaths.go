@@ -3,6 +3,8 @@ package platform
 import (
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -131,11 +133,10 @@ type UserProfile struct {
 
 // UserProfiles lists the profile directories that belong to actual users.
 //
-// It exists so that "which directories under ProfilesDirectory are users" is
-// answered in one place. Every module that walks profiles needs both halves of
-// this — the root, which is not always %SystemDrive%\Users, and the exclusion of
-// the template and service profiles Windows keeps beside the real ones — and the
-// second half was previously spelled out separately in each of them.
+// It exists so that "which directories are users" is answered in one place. The
+// answer has three parts: the root, which is not always %SystemDrive%\Users; the
+// template and service profiles Windows keeps beside the real ones, which are not
+// users; and the profiles ProfileList places somewhere else entirely, which are.
 func UserProfiles() ([]UserProfile, error) {
 	root := ProfilesDirectory()
 	entries, err := os.ReadDir(root)
@@ -150,7 +151,73 @@ func UserProfiles() ([]UserProfile, error) {
 		}
 		profiles = append(profiles, UserProfile{Name: entry.Name(), Path: filepath.Join(root, entry.Name())})
 	}
-	return profiles, nil
+
+	var outside []string
+	for _, path := range profileListPaths() {
+		if isUnder(path, root) || IsServiceProfile(path) {
+			continue
+		}
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			outside = append(outside, path)
+		}
+	}
+	return appendOutsideProfiles(profiles, outside), nil
+}
+
+// appendOutsideProfiles adds profiles kept outside the common root.
+//
+// The name becomes a directory in the run, and two roots can hold the same one:
+// C:\Users\alice and D:\Profiles\alice would be written over each other. The later
+// one is qualified by its drive.
+func appendOutsideProfiles(profiles []UserProfile, outside []string) []UserProfile {
+	taken := make(map[string]bool, len(profiles)+len(outside))
+	for _, profile := range profiles {
+		taken[strings.ToLower(profile.Name)] = true
+	}
+	seen := make(map[string]bool, len(outside))
+	outside = append([]string(nil), outside...)
+	sort.Strings(outside)
+	for _, path := range outside {
+		if seen[strings.ToLower(path)] {
+			continue
+		}
+		seen[strings.ToLower(path)] = true
+		base := filepath.Base(path)
+		name := base
+		for n := 1; taken[strings.ToLower(name)]; n++ {
+			name = base + " (" + strings.TrimSuffix(filepath.VolumeName(path), ":") + ")"
+			if n > 1 {
+				name += " " + strconv.Itoa(n)
+			}
+		}
+		taken[strings.ToLower(name)] = true
+		profiles = append(profiles, UserProfile{Name: name, Path: path})
+	}
+	return profiles
+}
+
+// ProfileFor finds the profile a path belongs to: its own directory or anything
+// inside it.
+func ProfileFor(path string) (UserProfile, bool) {
+	profiles, err := UserProfiles()
+	if err != nil {
+		return UserProfile{}, false
+	}
+	for _, profile := range profiles {
+		if strings.EqualFold(profile.Path, path) || isUnder(path, profile.Path) {
+			return profile, true
+		}
+	}
+	return UserProfile{}, false
+}
+
+// IsServiceProfile reports the profiles of LocalSystem and the service accounts,
+// which Windows keeps under its own directory.
+func IsServiceProfile(path string) bool { return isUnder(path, SystemRoot()) }
+
+func isUnder(path, root string) bool {
+	root = strings.TrimRight(root, `\/`)
+	return len(path) > len(root)+1 && strings.EqualFold(path[:len(root)], root) && os.IsPathSeparator(path[len(root)])
 }
 
 // IsReservedProfileName reports the directories Windows keeps under the profile

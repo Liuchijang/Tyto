@@ -119,14 +119,15 @@ func ResolveSourceRun(input, workDir string) (SourceRun, func(), error) {
 		if !strings.EqualFold(filepath.Ext(input), ".zip") {
 			return SourceRun{}, noCleanup, fmt.Errorf("analysis input %s is neither a run directory nor a .zip archive", input)
 		}
-		root, err := extractSourceArchive(input, workDir)
+		root, dest, err := extractSourceArchive(input, workDir)
 		if err != nil {
 			return SourceRun{}, noCleanup, err
 		}
 		source.Archive = input
 		source.Root = root
-		source.extractedInto = root
-		cleanup = func() { os.RemoveAll(root) }
+		source.extractedInto = dest
+		// dest, not root: an archive with a wrapping folder is analyzed from inside it.
+		cleanup = func() { os.RemoveAll(dest) }
 	}
 
 	source.load()
@@ -139,9 +140,9 @@ func ResolveSourceRun(input, workDir string) (SourceRun, func(), error) {
 // Inside would be fatal at the end of the run: the archive step zips the whole
 // run directory and RemoveRawOutputDir then deletes it, so the subject's evidence
 // would be copied into the analysis archive and the extraction deleted with it.
-func extractSourceArchive(archivePath, workDir string) (string, error) {
+func extractSourceArchive(archivePath, workDir string) (root, dest string, err error) {
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		return "", fmt.Errorf("create work directory %s: %w", workDir, err)
+		return "", "", fmt.Errorf("create work directory %s: %w", workDir, err)
 	}
 	// Checked here, not in the run's storage estimate. That estimate runs after
 	// this function returns, so by then the extraction has already consumed the
@@ -150,28 +151,28 @@ func extractSourceArchive(archivePath, workDir string) (string, error) {
 	// already reflects them.
 	if required, err := output.ArchiveUncompressedSize(archivePath); err == nil {
 		if free, err := resource.FreeSpaceBytes(workDir); err == nil && free < required {
-			return "", fmt.Errorf("extracting %s needs %s, only %s free in %s",
+			return "", "", fmt.Errorf("extracting %s needs %s, only %s free in %s",
 				filepath.Base(archivePath), resource.FormatBytes(required), resource.FormatBytes(free), workDir)
 		}
 	}
 
 	name := strings.TrimSuffix(filepath.Base(archivePath), filepath.Ext(archivePath))
-	dest := filepath.Join(workDir, name+"_source")
+	dest = filepath.Join(workDir, name+"_source")
 	// A leftover extraction from an interrupted run would silently mix two
 	// collections, so a name that is already taken is disambiguated rather than
 	// reused.
 	for attempt := 2; dirExists(dest); attempt++ {
 		if attempt > 64 {
-			return "", fmt.Errorf("cannot find a free extraction directory beside %s", workDir)
+			return "", "", fmt.Errorf("cannot find a free extraction directory beside %s", workDir)
 		}
 		dest = filepath.Join(workDir, fmt.Sprintf("%s_source_%d", name, attempt))
 	}
 
 	if _, err := output.ExtractRunArchive(archivePath, dest); err != nil {
 		os.RemoveAll(dest)
-		return "", fmt.Errorf("extract %s: %w", archivePath, err)
+		return "", "", fmt.Errorf("extract %s: %w", archivePath, err)
 	}
-	return findRunRoot(dest), nil
+	return findRunRoot(dest), dest, nil
 }
 
 // findRunRoot locates the run directory inside an extraction.

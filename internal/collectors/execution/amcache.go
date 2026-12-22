@@ -2,8 +2,11 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Liuchijang/Tyto/internal/acquisition"
 	"github.com/Liuchijang/Tyto/internal/logging"
@@ -59,6 +62,7 @@ func (c *amcacheCollector) Collect(ctx context.Context, req module.CollectReques
 	}
 
 	files := make([]module.FileInfo, 0, len(specs))
+	var failures []string
 	rawPool := &acquisition.RawVolumePool{}
 	defer rawPool.Close()
 	for _, spec := range specs {
@@ -75,14 +79,18 @@ func (c *amcacheCollector) Collect(ctx context.Context, req module.CollectReques
 				return module.CollectResult{Files: files, OutputPath: outDir, Error: fmt.Errorf("collect %s: %w", spec.relPath, err).Error()}
 			}
 
-			log.Debug(fmt.Sprintf("Skipping optional %s: %v", spec.relPath, err))
+			// Windows does not always keep both logs. One that is there and could not
+			// be read holds changes the hive does not have yet.
+			if _, statErr := os.Stat(spec.srcPath); !errors.Is(statErr, os.ErrNotExist) {
+				failures = append(failures, fmt.Sprintf("%s: %v", spec.relPath, err))
+			}
 			continue
 		}
 
 		files = append(files, fi)
 	}
 
-	return module.CollectResult{Files: files, OutputPath: outDir}
+	return module.CollectResult{Files: files, OutputPath: outDir, Error: strings.Join(failures, "; ")}
 }
 
 func collectAmcacheFile(spec amcacheFileSpec, rawPool *acquisition.RawVolumePool) (module.FileInfo, error) {

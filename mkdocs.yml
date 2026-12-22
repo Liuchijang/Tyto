@@ -1,0 +1,103 @@
+site_name: Tyto
+site_description: Windows forensic artifact collection and triage. Collect on the affected host, analyze anywhere.
+site_url: https://liuchijang.github.io/Tyto/
+repo_url: https://github.com/Liuchijang/Tyto
+repo_name: Liuchijang/Tyto
+# The artifact pages are edited in the wiki, so an edit link here would point nowhere.
+edit_uri: ""
+
+docs_dir: docs/site
+site_dir: _site
+hooks:
+  - docs/site_hooks.py
+
+theme:
+  name: material
+  # System fonts, so no page load depends on a font CDN.
+  font: false
+  icon:
+    logo: material/owl
+    repo: fontawesome/brands/github
+  favicon: assets/favicon.svg
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.highlight
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+extra_css:
+  - assets/tyto.css
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      # GitHub's anchors, so links written for the wiki also work here.
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds: {case: lower-ascii}
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+validation:
+  links:
+    anchors: warn
+    unrecognized_links: warn
+
+nav:
+  - Home: index.md
+  - Get started: getting-started.md
+  - Usage:
+      - Commands: usage.md
+      - Modules: modules.md
+      - Evidence handling: evidence.md
+  - Output reference:
+      - Overview: reference/index.md
+      - Execution:
+          - Prefetch: reference/Prefetch.md
+          - Amcache: reference/Amcache.md
+          - Jump lists: reference/Jump-Lists.md
+          - Recent files: reference/Recent-Files.md
+          - Shell link columns: reference/Shell-Link-Columns.md
+      - Registry:
+          - ShimCache: reference/ShimCache.md
+          - UserAssist: reference/UserAssist.md
+          - RecentDocs: reference/RecentDocs.md
+          - RunMRU: reference/RunMRU.md
+      - NTFS:
+          - $MFT: reference/MFT.md
+          - $UsnJrnl: reference/USN-Journal.md
+          - $Secure: reference/Secure-SDS.md
+      - System:
+          - Event log: reference/Event-Log.md
+          - SRUM: reference/SRUM.md
+          - WMI: reference/WMI.md
+      - Browsers: reference/Browsers.md
+      - Live state:
+          - Autoruns: reference/Autoruns.md
+          - Process Explorer: reference/Process-Explorer.md

@@ -28,9 +28,10 @@ type amcacheDataset struct {
 
 type amcacheResults struct {
 	Datasets []amcacheDataset
+	Warnings []string
 }
 
-var amcacheUnassociatedHeaders = []string{
+var amcacheFileHeaders = []string{
 	"ApplicationName",
 	"ProgramId",
 	"FileKeyLastWriteTimestamp",
@@ -52,6 +53,35 @@ var amcacheUnassociatedHeaders = []string{
 	"Usn",
 	"Language",
 	"Description",
+	"OriginalFileName",
+	"Publisher",
+	"KeyName",
+}
+
+var amcacheProgramColumns = []amcacheColumn{
+	amcacheString("ProgramId"),
+	amcacheLastWrite("KeyLastWriteTimestamp"),
+	amcacheString("Name"),
+	amcacheString("Version"),
+	amcacheString("Publisher"),
+	amcacheDate("InstallDate"),
+	amcacheDate("MsiInstallDate", "MsiInstallDate", "InstallDateMsi"),
+	amcacheString("Source"),
+	amcacheString("RootDirPath"),
+	amcacheString("RegistryKeyPath"),
+	amcacheString("UninstallString"),
+	amcacheBool("HiddenArp"),
+	amcacheBool("InboxModernApp"),
+	amcacheString("StoreAppType"),
+	amcacheString("PackageFullName"),
+	amcacheString("ManifestPath"),
+	amcacheString("MsiPackageCode"),
+	amcacheString("MsiProductCode"),
+	amcacheString("ProgramInstanceId"),
+	amcacheString("UserSid"),
+	amcacheString("OSVersionAtInstallTime"),
+	amcacheDecimal("Language"),
+	amcacheKeyName("KeyName"),
 }
 
 var amcacheDeviceContainerColumns = []amcacheColumn{
@@ -144,6 +174,9 @@ var amcacheShortcutColumns = []amcacheColumn{
 	amcacheKeyName("KeyName"),
 	amcacheString("LnkName", "LnkName", "ShortcutPath", "Path", "TargetPath"),
 	amcacheLastWrite("KeyLastWriteTimestamp"),
+	amcacheString("ShortcutTargetPath"),
+	amcacheString("ShortcutAumid"),
+	amcacheString("ShortcutProgramId"),
 }
 
 // amcacheHiveName is the file the collector writes and the name the live hive
@@ -236,7 +269,7 @@ func writeAmcacheAnalyzeResult(outDir string, results amcacheResults) module.Ana
 	if err != nil {
 		return analyzerError(outDir, err)
 	}
-	return module.AnalyzeResult{Files: files, OutputPath: outDir}
+	return withWarnings(module.AnalyzeResult{Files: files, OutputPath: outDir}, results.Warnings)
 }
 
 func writeAmcacheResults(outDir string, results amcacheResults) ([]module.FileInfo, error) {
@@ -279,7 +312,11 @@ func parseAmcacheResultsFromHiveFile(hivePath string) (amcacheResults, error) {
 		return amcacheResults{}, err
 	}
 	defer root.Close()
-	return parseAmcacheResultsFromRoot(root)
+	results, err := parseAmcacheResultsFromRoot(root)
+	if pending := pendingTransactions(root, amcacheHiveName); err == nil && pending != "" {
+		results.Warnings = append(results.Warnings, pending)
+	}
+	return results, err
 }
 
 func parseAmcacheResultsFromRoot(root registryKey) (amcacheResults, error) {
@@ -303,6 +340,7 @@ var amcacheInventories = []struct {
 	filename string
 	columns  []amcacheColumn
 }{
+	{[]string{`Root\InventoryApplication`}, "amcache_programs.csv", amcacheProgramColumns},
 	{[]string{`Root\InventoryDeviceContainer`}, "amcache_device_containers.csv", amcacheDeviceContainerColumns},
 	{[]string{`Root\InventoryDevicePnp`}, "amcache_device_pnps.csv", amcacheDevicePnpColumns},
 	{[]string{`Root\InventoryDriverBinary`}, "amcache_drive_binaries.csv", amcacheDriveBinaryColumns},
@@ -347,28 +385,23 @@ func parseNewAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 		return amcacheResults{}, false, nil
 	}
 
-	programIDs := map[string]struct{}{}
+	programs := map[string]string{}
 	if programsOK {
-		names, err := programsKey.SubkeyNames()
-		if err != nil {
+		if programs, err = amcachePrograms(programsKey, "Name"); err != nil {
 			return amcacheResults{}, true, fmt.Errorf("enumerate InventoryApplication: %w", err)
-		}
-		for _, name := range names {
-			programIDs[strings.TrimSpace(name)] = struct{}{}
 		}
 	}
 
 	results := amcacheResults{}
 	if filesOK {
-		rows, err := parseInventoryApplicationFileRows(filesKey, programIDs)
+		rows, unread, err := parseInventoryApplicationFileRows(filesKey, programs)
 		if err != nil {
 			return amcacheResults{}, true, err
 		}
-		results.Datasets = append(results.Datasets, amcacheDataset{
-			Filename: "amcache_unassociated_file_entries.csv",
-			Header:   amcacheUnassociatedHeaders,
-			Rows:     rows,
-		})
+		if unread > 0 {
+			results.Warnings = append(results.Warnings, fmt.Sprintf("%d InventoryApplicationFile key(s) could not be read", unread))
+		}
+		results.Datasets = append(results.Datasets, rows.datasets()...)
 	}
 
 	for i, inv := range amcacheInventories {
@@ -376,9 +409,12 @@ func parseNewAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 			continue
 		}
 		label := strings.TrimPrefix(inv.paths[0], `Root\`)
-		rows, err := amcacheSubkeyRows(inventoryKeys[i], label, inv.columns)
+		rows, unread, err := amcacheSubkeyRows(inventoryKeys[i], label, inv.columns)
 		if err != nil {
 			return amcacheResults{}, true, err
+		}
+		if unread > 0 {
+			results.Warnings = append(results.Warnings, fmt.Sprintf("%d %s key(s) could not be read", unread, label))
 		}
 		results.Datasets = append(results.Datasets, amcacheDataset{
 			Filename: inv.filename,
@@ -390,25 +426,64 @@ func parseNewAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 	return results, true, nil
 }
 
-func parseInventoryApplicationFileRows(filesKey registryKey, programIDs map[string]struct{}) ([][]string, error) {
+// amcachePrograms maps a program's identifier to its name.
+func amcachePrograms(programsKey registryKey, nameValue string) (map[string]string, error) {
+	ids, err := programsKey.SubkeyNames()
+	if err != nil {
+		return nil, err
+	}
+	programs := make(map[string]string, len(ids))
+	for _, id := range ids {
+		name := ""
+		if key, ok, err := programsKey.OpenSubkey(id); err == nil && ok {
+			name = readRegistryFirstString(key, nameValue)
+			key.Close()
+		}
+		programs[strings.TrimSpace(id)] = name
+	}
+	return programs, nil
+}
+
+// amcacheFileRows splits file entries by whether an installed program claims them.
+//
+// Both halves are written. Only the unassociated ones used to be, and nothing said
+// that the rest — 1,208 of 1,778 entries on one host — had been left out.
+type amcacheFileRows struct{ associated, unassociated [][]string }
+
+// add files row, whose first column is the program's name.
+func (r *amcacheFileRows) add(programs map[string]string, programID string, row []string) {
+	if name, ok := programs[programID]; ok {
+		row[0] = name
+		r.associated = append(r.associated, row)
+		return
+	}
+	row[0] = "Unassociated"
+	r.unassociated = append(r.unassociated, row)
+}
+
+func (r amcacheFileRows) datasets() []amcacheDataset {
+	return []amcacheDataset{
+		{Filename: "amcache_associated_file_entries.csv", Header: amcacheFileHeaders, Rows: r.associated},
+		{Filename: "amcache_unassociated_file_entries.csv", Header: amcacheFileHeaders, Rows: r.unassociated},
+	}
+}
+
+func parseInventoryApplicationFileRows(filesKey registryKey, programs map[string]string) (amcacheFileRows, int, error) {
 	names, err := filesKey.SubkeyNames()
 	if err != nil {
-		return nil, fmt.Errorf("enumerate InventoryApplicationFile: %w", err)
+		return amcacheFileRows{}, 0, fmt.Errorf("enumerate InventoryApplicationFile: %w", err)
 	}
 
-	rows := make([][]string, 0, len(names))
+	rows := amcacheFileRows{associated: [][]string{}, unassociated: [][]string{}}
+	unread := 0
 	for _, name := range names {
 		key, ok, err := filesKey.OpenSubkey(name)
 		if err != nil || !ok {
+			unread++
 			continue
 		}
 
 		programID := strings.TrimSpace(readRegistryFirstString(key, "ProgramId"))
-		if _, ok := programIDs[programID]; ok {
-			key.Close()
-			continue
-		}
-
 		fullPath := readRegistryFirstString(key, "LowerCaseLongPath", "LongPath", "Path")
 		fileName := readRegistryFirstString(key, "Name")
 		if fileName == "" && fullPath != "" {
@@ -418,13 +493,21 @@ func parseInventoryApplicationFileRows(filesKey registryKey, programIDs map[stri
 		if fileExt == "" && fileName != "" {
 			fileExt = strings.ToLower(filepath.Ext(fileName))
 		}
+		if fileName == "" {
+			// Windows 11 writes some entries with an identifier and nothing else. The
+			// key is named "file name|path hash", with the name cut to sixteen characters,
+			// and that is all that says what it was. Too short to take an extension from.
+			if before, _, found := strings.Cut(name, "|"); found {
+				fileName = before
+			}
+		}
 
-		rows = append(rows, []string{
-			"Unassociated",
+		rows.add(programs, programID, []string{
+			"",
 			programID,
 			key.LastWriteString(),
 			normalizeAmcacheSHA1(readRegistryFirstString(key, "FileId", "SHA1")),
-			readRegistryFirstBoolStringDefault(key, "False", "IsOsComponent"),
+			readRegistryFirstBoolString(key, "IsOsComponent"),
 			fullPath,
 			fileName,
 			fileExt,
@@ -432,20 +515,23 @@ func parseInventoryApplicationFileRows(filesKey registryKey, programIDs map[stri
 			readRegistryFirstString(key, "ProductName"),
 			readRegistryFirstDecimalString(key, "Size"),
 			readRegistryFirstString(key, "Version"),
-			readRegistryFirstString(key, "ProductVersion", "Version"),
+			readRegistryFirstString(key, "ProductVersion"),
 			readRegistryFirstString(key, "LongPathHash"),
 			readRegistryFirstString(key, "BinaryType"),
-			readRegistryFirstBoolStringDefault(key, "False", "IsPeFile"),
+			readRegistryFirstBoolString(key, "IsPeFile"),
 			readRegistryFirstString(key, "BinFileVersion", "FileVersion"),
 			readRegistryFirstString(key, "BinProductVersion", "ProductVersion"),
 			readRegistryFirstDecimalString(key, "Usn"),
 			readRegistryFirstString(key, "Language"),
 			readRegistryFirstString(key, "Description"),
+			readRegistryFirstString(key, "OriginalFileName"),
+			readRegistryFirstString(key, "Publisher"),
+			name,
 		})
 		key.Close()
 	}
 
-	return rows, nil
+	return rows, unread, nil
 }
 
 // amcacheField pulls one CSV column out of an inventory subkey.
@@ -500,12 +586,12 @@ func amcacheDecimal(header string, names ...string) amcacheColumn {
 	}}
 }
 
-// amcacheBool defaults to "False" rather than "" so a missing flag reads as the
-// flag being off, which is what Amcache means by omitting it.
+// amcacheBool leaves a missing flag blank. It used to print "False", which made
+// IsPeFile deny every executable on hives that do not have the value at all.
 func amcacheBool(header string, names ...string) amcacheColumn {
 	names = amcacheValueNames(header, names)
 	return amcacheColumn{header, func(key registryKey, _ string) string {
-		return readRegistryFirstBoolStringDefault(key, "False", names...)
+		return readRegistryFirstBoolString(key, names...)
 	}}
 }
 
@@ -535,16 +621,18 @@ func amcacheHeaders(columns []amcacheColumn) []string {
 // export has this shape; only the columns differ. A subkey that will not open is
 // skipped rather than failing the inventory, because one unreadable device entry
 // should not cost the other few thousand.
-func amcacheSubkeyRows(root registryKey, label string, columns []amcacheColumn) ([][]string, error) {
+func amcacheSubkeyRows(root registryKey, label string, columns []amcacheColumn) ([][]string, int, error) {
 	names, err := root.SubkeyNames()
 	if err != nil {
-		return nil, fmt.Errorf("enumerate %s: %w", label, err)
+		return nil, 0, fmt.Errorf("enumerate %s: %w", label, err)
 	}
 
+	unread := 0
 	rows := make([][]string, 0, len(names))
 	for _, name := range names {
 		key, ok, err := root.OpenSubkey(name)
 		if err != nil || !ok {
+			unread++
 			continue
 		}
 		row := make([]string, len(columns))
@@ -554,9 +642,12 @@ func amcacheSubkeyRows(root registryKey, label string, columns []amcacheColumn) 
 		rows = append(rows, row)
 		key.Close()
 	}
-	return rows, nil
+	return rows, unread, nil
 }
 
+// parseOldAmcacheResults reads the Root\File layout of Windows 8 and early Windows 10,
+// where every value is named by a hex number. The numbers are from published research
+// into the format; no hive of this kind has been available to check them against.
 func parseOldAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 	programsKey, programsOK, err := root.OpenSubkey(`Root\Programs`)
 	if err != nil {
@@ -577,18 +668,14 @@ func parseOldAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 		return amcacheResults{}, false, nil
 	}
 
-	programIDs := map[string]struct{}{}
+	programs := map[string]string{}
 	if programsOK {
-		names, err := programsKey.SubkeyNames()
-		if err != nil {
+		if programs, err = amcachePrograms(programsKey, "0"); err != nil {
 			return amcacheResults{}, false, fmt.Errorf("enumerate Programs: %w", err)
-		}
-		for _, name := range names {
-			programIDs[strings.TrimSpace(name)] = struct{}{}
 		}
 	}
 
-	rows := make([][]string, 0, 512)
+	rows := amcacheFileRows{associated: [][]string{}, unassociated: [][]string{}}
 	if filesOK {
 		if err := walkAmcacheFileKeys(filesKey, `Root\File`, func(_ string, entryKey string, key registryKey) error {
 			values := registryValueNameSet(key)
@@ -597,34 +684,37 @@ func parseOldAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 			}
 
 			programID := strings.TrimSpace(readRegistryFirstString(key, "100"))
-			if _, ok := programIDs[programID]; ok {
-				return nil
-			}
 
 			fullPath := readRegistryFirstString(key, "15")
-			fileName := filepath.Base(fullPath)
-			rows = append(rows, []string{
-				"Unassociated",
+			fileName := ""
+			if fullPath != "" {
+				fileName = filepath.Base(fullPath)
+			}
+			rows.add(programs, programID, []string{
+				"",
 				programID,
 				key.LastWriteString(),
 				normalizeAmcacheSHA1(readRegistryFirstString(key, "101")),
-				"False",
+				"",
 				fullPath,
 				fileName,
 				strings.ToLower(filepath.Ext(fileName)),
-				"",
+				normalizeRegistryDateString(readRegistryFirstDecimalString(key, "f")),
 				readRegistryFirstString(key, "0"),
 				readRegistryFirstDecimalString(key, "6"),
-				readRegistryFirstString(key, "d"),
-				readRegistryFirstString(key, "d"),
+				readRegistryFirstString(key, "5"),
 				"",
 				"",
-				"False",
-				readRegistryFirstString(key, "d"),
+				"",
+				"",
+				readRegistryFirstDecimalString(key, "2"),
 				"",
 				"",
 				readRegistryFirstDecimalString(key, "3"),
 				readRegistryFirstString(key, "c"),
+				"",
+				readRegistryFirstString(key, "1"),
+				entryKey,
 			})
 			return nil
 		}); err != nil {
@@ -632,15 +722,7 @@ func parseOldAmcacheResults(root registryKey) (amcacheResults, bool, error) {
 		}
 	}
 
-	return amcacheResults{
-		Datasets: []amcacheDataset{
-			{
-				Filename: "amcache_unassociated_file_entries.csv",
-				Header:   amcacheUnassociatedHeaders,
-				Rows:     rows,
-			},
-		},
-	}, true, nil
+	return amcacheResults{Datasets: rows.datasets()}, true, nil
 }
 
 func walkAmcacheFileKeys(key registryKey, currentPath string, visit func(keyPath, entryKey string, key registryKey) error) error {
@@ -704,14 +786,6 @@ func readRegistryFirstBoolString(key registryKey, names ...string) string {
 		}
 	}
 	return ""
-}
-
-func readRegistryFirstBoolStringDefault(key registryKey, defaultValue string, names ...string) string {
-	value := readRegistryFirstBoolString(key, names...)
-	if strings.TrimSpace(value) == "" {
-		return defaultValue
-	}
-	return value
 }
 
 func readRegistryFirstJoinedString(key registryKey, names ...string) string {

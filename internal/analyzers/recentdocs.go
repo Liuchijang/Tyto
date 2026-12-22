@@ -52,35 +52,26 @@ func (c *recentDocsParser) Analyze(ctx context.Context, req module.AnalyzeReques
 		return module.AnalyzeResult{OutputPath: outDir, Error: "no NTUSER.DAT sources found in collected registry output or live registry"}
 	}
 
-	rows := make([]recentDocsRow, 0, 256)
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return analyzerError(outDir, err)
-		}
-
-		hive, err := openUserHiveSource(source)
-		if err != nil {
-			continue
-		}
-		sourceRows, err := parseRecentDocsFromRoot(hive, source)
-		hive.Close()
-		if err != nil {
-			continue
-		}
-		rows = append(rows, sourceRows...)
+	rows, warnings, err := parseUserHives(ctx, sources, parseRecentDocsFromRoot)
+	if err != nil {
+		return analyzerError(outDir, err)
 	}
-
 	if len(rows) == 0 {
-		return module.AnalyzeResult{OutputPath: outDir, Error: "no RecentDocs entries parsed"}
+		return noEntries(outDir, "RecentDocs", warnings)
 	}
 
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Username == rows[j].Username {
 			if rows[i].KeyPath == rows[j].KeyPath {
-				if rows[i].MRUPosition == rows[j].MRUPosition {
-					return rows[i].ValueName < rows[j].ValueName
+				// Shorter first, so 10 follows 9 and a value outside the list leads.
+				a, b := rows[i].MRUPosition, rows[j].MRUPosition
+				if len(a) != len(b) {
+					return len(a) < len(b)
 				}
-				return rows[i].MRUPosition < rows[j].MRUPosition
+				if a != b {
+					return a < b
+				}
+				return rows[i].ValueName < rows[j].ValueName
 			}
 			return rows[i].KeyPath < rows[j].KeyPath
 		}
@@ -100,7 +91,7 @@ func (c *recentDocsParser) Analyze(ctx context.Context, req module.AnalyzeReques
 			row.KeyLastWriteTimestamp,
 		})
 	}
-	return csvResult(outDir, "recentdocs_entries.csv", []string{
+	return withWarnings(csvResult(outDir, "recentdocs_entries.csv", []string{
 		"Username",
 		"HiveSource",
 		"KeyPath",
@@ -109,7 +100,7 @@ func (c *recentDocsParser) Analyze(ctx context.Context, req module.AnalyzeReques
 		"MRUPosition",
 		"EntryName",
 		"KeyLastWriteTimestamp",
-	}, csvRows)
+	}, csvRows), warnings)
 }
 
 func parseRecentDocsFromRoot(root registryKey, source userHiveSource) ([]recentDocsRow, error) {

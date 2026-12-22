@@ -1,6 +1,7 @@
 package analyzers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -84,7 +85,6 @@ func liveUserNTUserSources() ([]userHiveSource, error) {
 	}
 
 	sources := make([]userHiveSource, 0, len(sids))
-	usersRoot := strings.ToLower(filepath.Clean(platform.ProfilesDirectory()))
 	for _, sid := range sids {
 		if strings.HasSuffix(sid, "_Classes") || sid == ".DEFAULT" {
 			continue
@@ -100,8 +100,12 @@ func liveUserNTUserSources() ([]userHiveSource, error) {
 			continue
 		}
 		expandedProfilePath := platform.ExpandEnv(profilePath)
-		if !strings.HasPrefix(strings.ToLower(expandedProfilePath), usersRoot+`\`) {
+		if platform.IsServiceProfile(expandedProfilePath) {
 			continue
+		}
+		username := filepath.Base(expandedProfilePath)
+		if profile, ok := platform.ProfileFor(expandedProfilePath); ok {
+			username = profile.Name
 		}
 
 		userKey, ok, err := openLiveKey(winreg.USERS, sid)
@@ -117,7 +121,7 @@ func liveUserNTUserSources() ([]userHiveSource, error) {
 		userKey.Close()
 
 		sources = append(sources, userHiveSource{
-			Username: filepath.Base(expandedProfilePath),
+			Username: username,
 			SID:      sid,
 			HiveName: "NTUSER.DAT",
 			Live:     true,
@@ -125,6 +129,51 @@ func liveUserNTUserSources() ([]userHiveSource, error) {
 	}
 
 	return sources, nil
+}
+
+// parseUserHives runs parse over every user's hive. A hive that will not read costs
+// that user's rows and nobody else's, and the warning names the user: without it, an
+// account that could not be read looks like one that did nothing.
+func parseUserHives[T any](ctx context.Context, sources []userHiveSource, parse func(registryKey, userHiveSource) ([]T, error)) ([]T, []string, error) {
+	var rows []T
+	var warnings []string
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		hive, err := openUserHiveSource(source)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", source.Username, err))
+			continue
+		}
+		if pending := pendingTransactions(hive, source.Username); pending != "" {
+			warnings = append(warnings, pending)
+		}
+		parsed, err := parse(hive, source)
+		hive.Close()
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", source.Username, err))
+		}
+		rows = append(rows, parsed...)
+	}
+	return rows, warnings, nil
+}
+
+// noEntries is the result for a run whose hives held nothing to report.
+func noEntries(outDir, what string, warnings []string) module.AnalyzeResult {
+	message := "no " + what + " entries parsed"
+	if len(warnings) > 0 {
+		message += ": " + strings.Join(warnings, "; ")
+	}
+	return module.AnalyzeResult{OutputPath: outDir, Error: message}
+}
+
+// withWarnings files warnings beside a result that did produce its CSVs.
+func withWarnings(result module.AnalyzeResult, warnings []string) module.AnalyzeResult {
+	if result.Error == "" {
+		result.Error = strings.Join(warnings, "; ")
+	}
+	return result
 }
 
 // openUserHiveSource opens one user hive: the live HKU subtree for a logged-on

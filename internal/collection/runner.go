@@ -207,6 +207,13 @@ func Run(ctx context.Context, modules []module.Module, opts Options) (output.Sum
 		archive, err := output.CompressRunDirectory(mgr.BaseDir(), memoryImages)
 		if err != nil {
 			log.Error(fmt.Sprintf("Failed to compress output: %v", err))
+			// The manifest had to name the archive before going into it. There is
+			// none now, and this directory is what gets handed over.
+			manifest.Archive = output.ArchiveInfo{}
+			manifest.UncompressedFiles = nil
+			if err := output.WriteManifest(mgr.BaseDir(), manifest); err != nil {
+				log.Error(fmt.Sprintf("Failed to correct the manifest: %v", err))
+			}
 		} else {
 			archivePath = archive.Path
 			if err := output.WriteArchiveHashFile(archive); err != nil {

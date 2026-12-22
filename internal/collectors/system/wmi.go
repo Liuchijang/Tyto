@@ -75,7 +75,7 @@ func (c *wmiCollector) Collect(ctx context.Context, req module.CollectRequest) m
 			continue
 		}
 
-		fi, err := collectWMIFile(src, filepath.Join(outDir, name), rawPool)
+		fi, err := rawPool.Acquire(src, filepath.Join(outDir, name))
 		if err != nil {
 			// A file that exists and could not be read is a warning, not a debug
 			// line. The WMI service holds this repository open, so this is the
@@ -104,31 +104,6 @@ func (c *wmiCollector) Collect(ctx context.Context, req module.CollectRequest) m
 		OutputPath: outDir,
 		Error:      strings.Join(failures, "; "),
 	}
-}
-
-// collectWMIFile copies one repository file, escalating the same three ways the
-// registry and Amcache collectors do.
-//
-// The escalation is not optional here. Winmgmt keeps OBJECTS.DATA and INDEX.BTR open
-// for the life of the service, and a plain copy is the attempt most likely to lose
-// to that; SeBackupPrivilege lifts an ACL but not a share-mode refusal, which is why
-// the raw NTFS read has to be the last resort rather than the missing step.
-func collectWMIFile(src, dst string, rawPool *acquisition.RawVolumePool) (module.FileInfo, error) {
-	fi, plainErr := utils.SafeCopyFile(src, dst)
-	if plainErr == nil {
-		return fi, nil
-	}
-
-	fi, backupErr := utils.SafeCopyFileBackup(src, dst)
-	if backupErr == nil {
-		return fi, nil
-	}
-
-	if _, rawErr := rawPool.CopyFile(src, dst); rawErr != nil {
-		return module.FileInfo{}, fmt.Errorf("copy failed: %v; backup semantics failed: %v; raw read failed: %w",
-			plainErr, backupErr, rawErr)
-	}
-	return utils.FileInfoFromPath(dst)
 }
 
 func (c *wmiCollector) EstimatedBytes() int64 {

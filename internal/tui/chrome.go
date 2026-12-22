@@ -14,7 +14,7 @@ import (
 
 const BannerColumnGap = 3
 
-// Mirrors the +---+ summary tables so panels and tables read as one system.
+// For consoles that cannot draw box characters.
 var asciiPanelBorder = lipgloss.Border{
 	Top:         "-",
 	Bottom:      "-",
@@ -291,7 +291,8 @@ func chromeFooter(width int, status string, keys help.KeyMap, model help.Model) 
 	if view := model.View(keys); view != "" {
 		lines = append(lines, helpStyle.Render(trimToWidth(view, innerWidth)))
 	}
-	return footerBarStyle.Width(innerWidth).Render(strings.Join(lines, "\n"))
+	// Width counts the padding: given innerWidth, a full line wrapped by two columns.
+	return footerBarStyle.Width(innerWidth + footerBarStyle.GetHorizontalPadding()).Render(strings.Join(lines, "\n"))
 }
 
 // chromePanel wraps body content in the bordered panel, padded to fill it.

@@ -83,7 +83,10 @@ func (m mountedKey) LastWriteString() string { return registryKeyLastWriteString
 func (m mountedKey) Close()                  { m.key.Close() }
 
 // fileKey reads a hive parsed from its file.
-type fileKey struct{ key *registryfile.Key }
+type fileKey struct {
+	key   *registryfile.Key
+	dirty bool
+}
 
 func (f fileKey) OpenSubkey(path string) (registryKey, bool, error) {
 	key, err := f.key.OpenPath(path)
@@ -95,7 +98,7 @@ func (f fileKey) OpenSubkey(path string) (registryKey, bool, error) {
 		}
 		return nil, false, err
 	}
-	return fileKey{key}, true, nil
+	return fileKey{key: key}, true, nil
 }
 
 func (f fileKey) SubkeyNames() ([]string, error) { return f.key.SubkeyNames() }
@@ -147,8 +150,19 @@ func openCollectedHive(path string) (registryKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fileKey{root}, nil
+	return fileKey{key: root, dirty: hive.Dirty()}, nil
 }
+
+// pendingTransactions is the warning for a hive root whose newest changes are only in
+// the .LOG files beside it, or "" when there is nothing to say.
+func pendingTransactions(root registryKey, name string) string {
+	if file, ok := root.(fileKey); ok && file.dirty {
+		return name + ": " + dirtyHiveWarning
+	}
+	return ""
+}
+
+const dirtyHiveWarning = "the hive has changes in its transaction logs that are not replayed, so the newest entries may be missing"
 
 // openLiveKey wraps a live registry root, e.g. winreg.LOCAL_MACHINE.
 func openLiveKey(root winreg.Key, path string) (registryKey, bool, error) {
