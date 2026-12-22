@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Liuchijang/Tyto/internal/acquisition"
@@ -60,6 +61,9 @@ func collectRegistryDirect(ctx context.Context, outDir string) ([]module.FileInf
 		}
 
 		username := filepath.Base(profileDir)
+		if profile, ok := platform.ProfileFor(profileDir); ok {
+			username = profile.Name
+		}
 		userOutDir := filepath.Join(outDir, "users", username)
 		if err := os.MkdirAll(userOutDir, 0o755); err != nil {
 			return nil, nil, fmt.Errorf("create dir for %s: %w", username, err)
@@ -111,7 +115,8 @@ func collectRegistryDirect(ctx context.Context, outDir string) ([]module.FileInf
 	var errs []string
 	for _, spec := range specs {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			errs = append(errs, err.Error())
+			break
 		}
 
 		fi, err := collectHiveSpec(spec, rawPool)
@@ -209,6 +214,7 @@ func saveRegistryHive(spec hiveSpec) (module.FileInfo, error) {
 	return utils.FileInfoFromPath(spec.dstPath)
 }
 
+// loadProfileSIDMap maps each user's SID to their profile directory, wherever it is.
 func loadProfileSIDMap() (map[string]string, error) {
 	profilesKey, err := winreg.OpenKey(winreg.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, winreg.READ)
 	if err != nil {
@@ -221,8 +227,15 @@ func loadProfileSIDMap() (map[string]string, error) {
 		return nil, err
 	}
 
+	// Windows renames a profile it could not load to <SID>.bak and can keep both
+	// entries on one directory. Taken twice, the second copy would replace the
+	// first after it was hashed, so the live SID goes first and wins.
+	sort.SliceStable(sids, func(i, j int) bool {
+		return !strings.HasSuffix(sids[i], ".bak") && strings.HasSuffix(sids[j], ".bak")
+	})
+
 	out := make(map[string]string)
-	usersRoot := strings.ToLower(filepath.Clean(platform.ProfilesDirectory()))
+	taken := make(map[string]bool)
 	for _, sid := range sids {
 		key, err := winreg.OpenKey(profilesKey, sid, winreg.READ)
 		if err != nil {
@@ -236,9 +249,10 @@ func loadProfileSIDMap() (map[string]string, error) {
 		}
 
 		expanded := platform.ExpandEnv(path)
-		if !strings.HasPrefix(strings.ToLower(expanded), usersRoot+`\`) {
+		if platform.IsServiceProfile(expanded) || taken[strings.ToLower(expanded)] {
 			continue
 		}
+		taken[strings.ToLower(expanded)] = true
 		out[sid] = expanded
 	}
 	return out, nil

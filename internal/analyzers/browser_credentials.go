@@ -43,7 +43,7 @@ var chromiumLoginsTable = browserTable{
 		rawColumn("username_element"),
 		rawColumn("username_value"),
 		rawColumn("password_element"),
-		rawColumn("password_value"),
+		secretColumn("password_value"),
 		encryptionStateColumn("password_value", "PasswordEncryption"),
 		chromiumTimeColumn("date_created", "DateCreatedUTC"),
 		chromiumTimeColumn("date_last_used", "DateLastUsedUTC"),
@@ -96,6 +96,87 @@ var chromiumAutofillProfileTable = browserTable{
 		unixSecondsColumn("date_modified", "DateModifiedUTC"),
 		rawColumn("language_code"),
 		rawColumn("label"),
+	},
+}
+
+// chromiumAddressesTable and chromiumAddressTokensTable are where current Chrome
+// and Edge keep what autofill_profiles used to hold: one row per address, and one
+// row per part of it, joined on guid.
+var chromiumAddressesTable = browserTable{
+	name:    "addresses",
+	orderBy: "date_modified",
+	columns: []browserColumn{
+		rawColumn("guid"),
+		rawColumn("label"),
+		rawColumn("language_code"),
+		rawColumn("use_count"),
+		unixSecondsColumn("use_date", "UseDateUTC"),
+		unixSecondsColumn("date_modified", "DateModifiedUTC"),
+		rawColumn("record_type"),
+		rawColumn("initial_creator_id"),
+	},
+}
+
+// autofillFieldTypes names the parts of Chromium's FieldType that a person would
+// recognize. The rest are derived pieces of these and keep their number.
+var autofillFieldTypes = map[int64]string{
+	3:   "FirstName",
+	4:   "MiddleName",
+	5:   "LastName",
+	7:   "FullName",
+	9:   "Email",
+	14:  "Phone",
+	33:  "City",
+	34:  "State",
+	35:  "PostalCode",
+	36:  "Country",
+	60:  "Company",
+	77:  "StreetAddress",
+	81:  "DependentLocality",
+	103: "StreetName",
+	104: "HouseNumber",
+}
+
+var chromiumAddressTokensTable = browserTable{
+	name:    "address_type_tokens",
+	orderBy: "guid",
+	columns: []browserColumn{
+		rawColumn("guid"),
+		rawColumn("type"),
+		namedColumn("type", "TypeResolved", func(value any) string {
+			return autofillFieldTypes[browserInt(value)]
+		}),
+		rawColumn("value"),
+		rawColumn("verification_status"),
+	},
+}
+
+// Edge records form input in tables of its own, beside Chromium's autofill table
+// and not repeated in it: on one collected profile they held 3,979 values, 756 of
+// them absent from autofill. The site and the label are in the second table,
+// joined on field_id.
+var edgeFieldValuesTable = browserTable{
+	name:    "autofill_edge_field_values",
+	orderBy: "date_created",
+	columns: []browserColumn{
+		rawColumn("field_id"),
+		rawColumn("value"),
+		rawColumn("count"),
+		unixSecondsColumn("date_created", "DateCreatedUTC"),
+		unixSecondsColumn("date_last_used", "DateLastUsedUTC"),
+		boolColumn("is_masked", "IsMasked"),
+		rawColumn("submission_source"),
+	},
+}
+
+var edgeFieldInfoTable = browserTable{
+	name:    "autofill_edge_field_client_info",
+	orderBy: "date_created",
+	columns: []browserColumn{
+		rawColumn("field_id"),
+		rawColumn("domain_value"),
+		rawColumn("label"),
+		unixSecondsColumn("date_created", "DateCreatedUTC"),
 	},
 }
 
@@ -155,6 +236,10 @@ func (c *browserCredentialsParser) Analyze(ctx context.Context, req module.Analy
 		{database: "Web Data", tables: []browserExportTable{
 			{suffix: "autofill.csv", table: chromiumAutofillTable},
 			{suffix: "autofill_profiles.csv", table: chromiumAutofillProfileTable},
+			{suffix: "autofill_addresses.csv", table: chromiumAddressesTable},
+			{suffix: "autofill_address_parts.csv", table: chromiumAddressTokensTable},
+			{suffix: "autofill_edge_values.csv", table: edgeFieldValuesTable},
+			{suffix: "autofill_edge_fields.csv", table: edgeFieldInfoTable},
 		}},
 		{database: "formhistory.sqlite", tables: []browserExportTable{
 			{suffix: "form_history.csv", table: firefoxFormHistoryTable},
@@ -167,16 +252,12 @@ func (c *browserCredentialsParser) Analyze(ctx context.Context, req module.Analy
 	result.Files = append(result.Files, extra...)
 	// A Firefox logins.json on its own is enough to make the module a success,
 	// even when no Chromium profile had a credential store to read.
-	if len(result.Files) > 0 {
-		if len(warnings) == 0 {
-			return result
-		}
-		joined := strings.Join(warnings, "; ")
-		if result.Error == "" {
-			result.Error = joined
-		} else {
-			result.Error += "; " + joined
-		}
+	if result.Error == noBrowserArtifacts {
+		result.Error = ""
 	}
+	if result.Error != "" {
+		warnings = append([]string{result.Error}, warnings...)
+	}
+	result.Error = strings.Join(warnings, "; ")
 	return result
 }

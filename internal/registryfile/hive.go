@@ -101,6 +101,13 @@ func New(data []byte) (*Hive, error) {
 	return hive, nil
 }
 
+// Dirty reports whether changes were still in the transaction logs when the hive was
+// copied. Windows bumps the first sequence number before writing and the second after,
+// and this package does not replay the logs.
+func (h *Hive) Dirty() bool {
+	return binary.LittleEndian.Uint32(h.data[4:]) != binary.LittleEndian.Uint32(h.data[8:])
+}
+
 // Root returns the hive's root key.
 func (h *Hive) Root() (*Key, error) {
 	return h.keyAt(h.root)

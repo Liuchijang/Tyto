@@ -94,12 +94,12 @@ func (r SummaryReport) Render() string {
 		{"Finished", r.FinishedAt.Format(time.RFC3339)},
 		{"Host timezone", r.Timezone.String()},
 		{"Output", r.OutputDir},
-		{"Collectors", fmt.Sprintf("%d", r.CollectorsTotal)},
+		{"Modules", fmt.Sprintf("%d", r.CollectorsTotal)},
 		{"Succeeded", fmt.Sprintf("%d", r.SuccessCount)},
 		{"Failed", fmt.Sprintf("%d", r.FailureCount)},
 		{"Skipped", fmt.Sprintf("%d", r.SkippedCount)},
 		{"Workers", r.Workers},
-		{"Timeout per collector", formatTimeout(r.TimeoutPerCollector)},
+		{"Timeout per module", formatTimeout(r.TimeoutPerCollector)},
 		{"Total duration", formatDuration(r.TotalDuration)},
 	}
 
@@ -142,6 +142,17 @@ func (r SummaryReport) Render() string {
 			b.WriteString("\n")
 		}
 	}
+	skipped := r.SkippedResults()
+	if len(skipped) > 0 {
+		b.WriteString("\n\nSkipped\n")
+		b.WriteString(strings.Repeat("-", len("Skipped")))
+		b.WriteString("\n")
+		for _, result := range skipped {
+			b.WriteString(fmt.Sprintf("- [%s] %s\n", result.Category, result.CollectorName))
+			b.WriteString(wrapText("reason: "+sanitizeCell(result.Error), 118, "  "))
+			b.WriteString("\n")
+		}
+	}
 	warnings := r.WarningResults()
 	if len(warnings) > 0 {
 		b.WriteString("\n\nWarnings (succeeded with partial errors)\n")
@@ -161,11 +172,23 @@ func (r SummaryReport) Render() string {
 func (r SummaryReport) FailedResults() []module.Result {
 	var failed []module.Result
 	for _, result := range r.Results {
-		if !result.Success {
+		if !result.Success && !result.Skipped {
 			failed = append(failed, result)
 		}
 	}
 	return failed
+}
+
+// SkippedResults holds the modules that had nothing to do, which is not a failure:
+// the summary's own counters already keep the two apart.
+func (r SummaryReport) SkippedResults() []module.Result {
+	var skipped []module.Result
+	for _, result := range r.Results {
+		if result.Skipped {
+			skipped = append(skipped, result)
+		}
+	}
+	return skipped
 }
 
 func (r SummaryReport) WarningResults() []module.Result {
@@ -237,12 +260,12 @@ func renderTerminalInfoTable(report SummaryReport, width int) string {
 		{"Finished", report.FinishedAt.Format(time.RFC3339)},
 		{"Host timezone", report.Timezone.String()},
 		{"Output", report.OutputDir},
-		{"Collectors", fmt.Sprintf("%d", report.CollectorsTotal)},
+		{"Modules", fmt.Sprintf("%d", report.CollectorsTotal)},
 		{"Succeeded", fmt.Sprintf("%d", report.SuccessCount)},
 		{"Failed", fmt.Sprintf("%d", report.FailureCount)},
 		{"Skipped", fmt.Sprintf("%d", report.SkippedCount)},
 		{"Workers", report.Workers},
-		{"Timeout per collector", formatTimeout(report.TimeoutPerCollector)},
+		{"Timeout per module", formatTimeout(report.TimeoutPerCollector)},
 		{"Total duration", formatDuration(report.TotalDuration)},
 	}
 

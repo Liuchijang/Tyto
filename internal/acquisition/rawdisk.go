@@ -2,6 +2,7 @@
 package acquisition
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -81,7 +82,27 @@ type DataAttribute struct {
 	Name     string
 	StartVCN int64
 	RealSize int64
-	Runs     []DataRun
+	// ValidSize is how much of the stream has been written. NTFS reads the rest back as
+	// zeros; the clusters there still hold whatever was on the disk before.
+	ValidSize int64
+	Flags     uint16
+	Runs      []DataRun
+	// Resident is the content itself when it is small enough to sit in the record.
+	Resident []byte
+}
+
+// Attribute flags for content whose clusters are not its bytes.
+const (
+	attributeCompressed = 0x0001
+	attributeEncrypted  = 0x4000
+)
+
+// dataStream is one stream assembled from every attribute that describes it.
+type dataStream struct {
+	Runs      []DataRun
+	RealSize  int64
+	ValidSize int64
+	Resident  []byte
 }
 
 type FileNameRef struct {
@@ -265,7 +286,7 @@ func (v *RawVolume) CopyMFTToFile(volData *NTFSVolumeData, outputPath string) (i
 	if size <= 0 || (volData.mftRealSize > 0 && volData.mftRealSize < size) {
 		size = volData.mftRealSize
 	}
-	return v.CopyDataRunsToFile(volData, volData.mftDataRuns, size, outputPath)
+	return v.copyStreamToFile(volData, dataStream{Runs: volData.mftDataRuns, RealSize: size, ValidSize: size}, outputPath)
 }
 
 func (v *RawVolume) ReadMFTRecord(volData *NTFSVolumeData, recordNumber uint64) ([]byte, error) {
@@ -297,8 +318,11 @@ func CopyNamedDataStreamFromMFTRecord(vol *RawVolume, volData *NTFSVolumeData, r
 	if len(attrs) == 0 {
 		return 0, "", fmt.Errorf("named data stream %s not found", streamName)
 	}
-	runs, realSize := mergeDataAttributes(attrs)
-	return vol.CopyDataRunsToFile(volData, runs, realSize, outputPath)
+	stream, err := mergeDataAttributes(attrs, int64(volData.BytesPerCluster))
+	if err != nil {
+		return 0, "", err
+	}
+	return vol.copyStreamToFile(volData, stream, outputPath)
 }
 
 func ReadNamedDataStreamFromMFTRecord(vol *RawVolume, volData *NTFSVolumeData, recordNumber uint64, streamName string) ([]byte, error) {
@@ -309,11 +333,14 @@ func ReadNamedDataStreamFromMFTRecord(vol *RawVolume, volData *NTFSVolumeData, r
 	if len(attrs) == 0 {
 		return nil, fmt.Errorf("named data stream %s not found", streamName)
 	}
-	runs, realSize := mergeDataAttributes(attrs)
-	return vol.ReadDataRuns(volData, runs, realSize)
+	stream, err := mergeDataAttributes(attrs, int64(volData.BytesPerCluster))
+	if err != nil {
+		return nil, err
+	}
+	return vol.readStream(volData, stream)
 }
 
-// CopyFileFromRawPath drops the digest CopyDataRunsToFile computes: its callers
+// CopyFileFromRawPath drops the digest copyStreamToFile computes: its callers
 // are locked-file fallbacks that record their own FileInfo, and none of them ask
 // for a hash.
 func CopyFileFromRawPath(vol *RawVolume, volData *NTFSVolumeData, path string, outputPath string) (int64, error) {
@@ -328,8 +355,11 @@ func CopyFileFromRawPath(vol *RawVolume, volData *NTFSVolumeData, path string, o
 	if len(attrs) == 0 {
 		return 0, fmt.Errorf("default data stream not found for %s", path)
 	}
-	runs, realSize := mergeDataAttributes(attrs)
-	written, _, err := vol.CopyDataRunsToFile(volData, runs, realSize, outputPath)
+	stream, err := mergeDataAttributes(attrs, int64(volData.BytesPerCluster))
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", path, err)
+	}
+	written, _, err := vol.copyStreamToFile(volData, stream, outputPath)
 	return written, err
 }
 
@@ -341,27 +371,47 @@ func CopyFileFromRawPath(vol *RawVolume, volData *NTFSVolumeData, path string, o
 // VCNs. Reading them in the order the attribute list happened to yield would
 // splice the file's fragments together out of order — the copy would be the
 // right length and the wrong bytes — so they are sorted by StartVCN first.
-// RealSize is only stored on the first extent, hence the max rather than a sum.
-func mergeDataAttributes(attrs []DataAttribute) ([]DataRun, int64) {
+// The sizes are only stored on the first extent.
+//
+// An extent that is missing, or content NTFS stored transformed, is an error: the
+// copy would have the right length and the wrong bytes.
+func mergeDataAttributes(attrs []DataAttribute, bytesPerCluster int64) (dataStream, error) {
 	sort.Slice(attrs, func(i, j int) bool { return attrs[i].StartVCN < attrs[j].StartVCN })
 
-	var runs []DataRun
-	var realSize int64
-	for _, attr := range attrs {
-		runs = append(runs, attr.Runs...)
-		if attr.RealSize > realSize {
-			realSize = attr.RealSize
+	var stream dataStream
+	covered := int64(0)
+	for i, attr := range attrs {
+		switch {
+		case attr.Flags&attributeCompressed != 0:
+			return dataStream{}, fmt.Errorf("the stream is NTFS-compressed and cannot be read from raw clusters")
+		case attr.Flags&attributeEncrypted != 0:
+			return dataStream{}, fmt.Errorf("the stream is EFS-encrypted and cannot be read from raw clusters")
+		case attr.Resident != nil:
+			size := int64(len(attr.Resident))
+			return dataStream{Resident: attr.Resident, RealSize: size, ValidSize: size}, nil
+		case attr.StartVCN != covered:
+			return dataStream{}, fmt.Errorf("the extent at cluster %d is missing", covered)
+		}
+		if i == 0 {
+			stream.RealSize, stream.ValidSize = attr.RealSize, attr.ValidSize
+		}
+		stream.Runs = append(stream.Runs, attr.Runs...)
+		for _, run := range attr.Runs {
+			covered += run.Length
 		}
 	}
-	return runs, realSize
+	if have := covered * bytesPerCluster; have < stream.RealSize {
+		return dataStream{}, fmt.Errorf("run list covers %d of %d bytes", have, stream.RealSize)
+	}
+	return stream, nil
 }
 
-// CopyDataRunsToFile returns the SHA-256 of the bytes it wrote alongside the
+// copyStreamToFile returns the SHA-256 of the bytes it wrote alongside the
 // byte count. Hashing here rather than re-opening outputPath afterwards halves
 // the I/O on artifacts that are routinely gigabytes ($MFT, $Secure:$SDS) — the
 // second pass used to read the whole file back off the evidence drive purely to
 // digest bytes this function already had in hand.
-func (v *RawVolume) CopyDataRunsToFile(volData *NTFSVolumeData, runs []DataRun, realSize int64, outputPath string) (int64, string, error) {
+func (v *RawVolume) copyStreamToFile(volData *NTFSVolumeData, stream dataStream, outputPath string) (int64, string, error) {
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return 0, "", fmt.Errorf("create output dir: %w", err)
 	}
@@ -372,103 +422,68 @@ func (v *RawVolume) CopyDataRunsToFile(volData *NTFSVolumeData, runs []DataRun, 
 	}
 	defer outFile.Close()
 
-	const chunkSize = 1024 * 1024
-	var totalWritten int64
-	bytesPerCluster := int64(volData.BytesPerCluster)
 	digest := sha256.New()
-	sink := io.MultiWriter(outFile, digest)
-
-	for _, run := range runs {
-		runBytes := run.Length * bytesPerCluster
-		if remaining := realSize - totalWritten; remaining < runBytes {
-			runBytes = remaining
-		}
-		if runBytes <= 0 {
-			break
-		}
-
-		if run.Sparse {
-			zero := make([]byte, min(chunkSize, runBytes))
-			for written := int64(0); written < runBytes; {
-				toWrite := min(int64(len(zero)), runBytes-written)
-				n, err := sink.Write(zero[:toWrite])
-				if err != nil {
-					return totalWritten, "", fmt.Errorf("write sparse run: %w", err)
-				}
-				written += int64(n)
-				totalWritten += int64(n)
-			}
-			continue
-		}
-
-		runOffset := run.LCN * bytesPerCluster
-		for consumed := int64(0); consumed < runBytes; {
-			toRead := min(chunkSize, runBytes-consumed)
-			buf, err := v.ReadAtOffset(runOffset+consumed, toRead)
-			if err != nil {
-				return totalWritten, "", fmt.Errorf("read run at offset %d: %w", runOffset+consumed, err)
-			}
-			n, err := sink.Write(buf)
-			if err != nil {
-				return totalWritten, "", fmt.Errorf("write output: %w", err)
-			}
-			consumed += int64(n)
-			totalWritten += int64(n)
-		}
+	written, err := emitStream(v.ReadAtOffset, int64(volData.BytesPerCluster), stream, io.MultiWriter(outFile, digest))
+	if err != nil {
+		return written, "", err
 	}
-
 	if err := outFile.Sync(); err != nil {
-		return totalWritten, "", fmt.Errorf("sync output: %w", err)
+		return written, "", fmt.Errorf("sync output: %w", err)
 	}
-	// A run list that does not cover realSize means the copy is truncated. Reporting
-	// success here would hand the caller a short file to hash and record as evidence.
-	if totalWritten < realSize {
-		return totalWritten, "", fmt.Errorf("run list covers %d of %d bytes", totalWritten, realSize)
-	}
-	return totalWritten, hex.EncodeToString(digest.Sum(nil)), nil
+	return written, hex.EncodeToString(digest.Sum(nil)), nil
 }
 
-func (v *RawVolume) ReadDataRuns(volData *NTFSVolumeData, runs []DataRun, realSize int64) ([]byte, error) {
-	if realSize < 0 {
-		return nil, fmt.Errorf("invalid real size: %d", realSize)
+func (v *RawVolume) readStream(volData *NTFSVolumeData, stream dataStream) ([]byte, error) {
+	var out bytes.Buffer
+	if _, err := emitStream(v.ReadAtOffset, int64(volData.BytesPerCluster), stream, &out); err != nil {
+		return nil, err
 	}
-	if realSize == 0 {
-		return []byte{}, nil
+	return out.Bytes(), nil
+}
+
+// emitStream writes a stream's content to sink the way NTFS would return it: sparse
+// runs and everything past ValidSize as zeros.
+func emitStream(read func(offset, size int64) ([]byte, error), bytesPerCluster int64, stream dataStream, sink io.Writer) (int64, error) {
+	if stream.Resident != nil {
+		n, err := sink.Write(stream.Resident)
+		return int64(n), err
 	}
 
-	out := make([]byte, 0, realSize)
-	bytesPerCluster := int64(volData.BytesPerCluster)
-
-	for _, run := range runs {
-		runBytes := run.Length * bytesPerCluster
-		if remaining := realSize - int64(len(out)); remaining < runBytes {
-			runBytes = remaining
-		}
-		if runBytes <= 0 {
-			break
-		}
-
-		if run.Sparse {
-			out = append(out, make([]byte, runBytes)...)
-			continue
-		}
-
-		runOffset := run.LCN * bytesPerCluster
-		for consumed := int64(0); consumed < runBytes; {
-			toRead := min(1024*1024, runBytes-consumed)
-			buf, err := v.ReadAtOffset(runOffset+consumed, toRead)
-			if err != nil {
-				return nil, fmt.Errorf("read run at offset %d: %w", runOffset+consumed, err)
+	const chunkSize = 1024 * 1024
+	var zero []byte
+	var written int64
+	for _, run := range stream.Runs {
+		runStart := written
+		runBytes := min(run.Length*bytesPerCluster, stream.RealSize-written)
+		for written-runStart < runBytes {
+			size := min(chunkSize, runBytes-(written-runStart))
+			var buf []byte
+			if run.Sparse || written >= stream.ValidSize {
+				if zero == nil {
+					zero = make([]byte, chunkSize)
+				}
+				buf = zero[:size]
+			} else {
+				size = min(size, stream.ValidSize-written)
+				offset := run.LCN*bytesPerCluster + written - runStart
+				var err error
+				if buf, err = read(offset, size); err != nil {
+					return written, fmt.Errorf("read run at offset %d: %w", offset, err)
+				}
 			}
-			out = append(out, buf...)
-			consumed += int64(len(buf))
+			n, err := sink.Write(buf)
+			written += int64(n)
+			if err != nil {
+				return written, fmt.Errorf("write output: %w", err)
+			}
 		}
 	}
-
-	if int64(len(out)) > realSize {
-		out = out[:realSize]
+	// A run list that does not cover RealSize means the copy is truncated. Reporting
+	// success here would hand the caller a short file to hash and record as evidence.
+	if written < stream.RealSize {
+		return written, fmt.Errorf("run list covers %d of %d bytes", written, stream.RealSize)
 	}
-	return out, nil
+	return written, nil
 }
 
 func (v *RawVolume) ReadLogicalFromRuns(volData *NTFSVolumeData, runs []DataRun, logicalOffset, size int64) ([]byte, error) {
@@ -547,17 +562,34 @@ func (v *RawVolume) ensureMFTDataRuns(volData *NTFSVolumeData) error {
 		return fmt.Errorf("apply fixup base MFT record: %w", err)
 	}
 
-	attrs, err := collectDataAttributesFromRecordWithExtensions(v, volData, record0, 0, "")
+	// The extension records of a badly fragmented $MFT are themselves in the $MFT, inside
+	// the part the base record maps. That part has to be usable before they can be read.
+	base, _, _, err := parseDataAttributes(record0)
 	if err != nil {
-		return fmt.Errorf("collect MFT data runs: %w", err)
+		return fmt.Errorf("parse base MFT record: %w", err)
 	}
-	runs, realSize := mergeDataAttributes(attrs)
-	if len(runs) == 0 {
+	for _, attr := range base {
+		if attr.Name == "" && attr.StartVCN == 0 {
+			volData.mftDataRuns = attr.Runs
+		}
+	}
+	stream, err := func() (dataStream, error) {
+		attrs, err := collectDataAttributesFromRecordWithExtensions(v, volData, record0, 0, "")
+		if err != nil {
+			return dataStream{}, err
+		}
+		return mergeDataAttributes(attrs, int64(volData.BytesPerCluster))
+	}()
+	if err != nil || len(stream.Runs) == 0 {
+		volData.mftDataRuns = nil
+		if err != nil {
+			return fmt.Errorf("collect MFT data runs: %w", err)
+		}
 		return fmt.Errorf("no data runs found for $MFT")
 	}
 
-	volData.mftDataRuns = runs
-	volData.mftRealSize = realSize
+	volData.mftDataRuns = stream.Runs
+	volData.mftRealSize = stream.RealSize
 	return nil
 }
 
@@ -581,12 +613,11 @@ func collectDataAttributesFromRecordWithExtensions(vol *RawVolume, volData *NTFS
 			matches = append(matches, attr)
 		}
 	}
-	if len(matches) > 0 {
-		return matches, nil
-	}
+	// Finding some of the stream here does not mean finding all of it: a fragmented one
+	// starts in the base record and goes on in others.
 
 	if len(attrRefs) == 0 && pendingAttrList != nil {
-		data, err := vol.ReadDataRuns(volData, pendingAttrList.Runs, pendingAttrList.RealSize)
+		data, err := vol.readStream(volData, dataStream{Runs: pendingAttrList.Runs, RealSize: pendingAttrList.RealSize, ValidSize: pendingAttrList.RealSize})
 		if err != nil {
 			return nil, fmt.Errorf("read non-resident attribute list for record %d: %w", recordNumber, err)
 		}
@@ -596,10 +627,6 @@ func collectDataAttributesFromRecordWithExtensions(vol *RawVolume, volData *NTFS
 		}
 		attrRefs = refs
 	}
-	if len(attrRefs) == 0 {
-		return nil, fmt.Errorf("named data stream %s not found", streamName)
-	}
-
 	seen := map[uint64]struct{}{recordNumber: {}}
 	for _, ref := range attrRefs {
 		if !strings.EqualFold(ref.Name, streamName) {
@@ -671,8 +698,17 @@ func parseDataAttributes(record []byte) ([]DataAttribute, []attributeListRef, *n
 		nonResident := attr[8] != 0
 		name := ntfs.AttributeName(attr)
 
+		if attrType == 0x80 && !nonResident && len(attr) >= 22 {
+			size := int(binary.LittleEndian.Uint32(attr[16:20]))
+			at := int(binary.LittleEndian.Uint16(attr[20:22]))
+			if at+size > len(attr) {
+				return nil, nil, nil, fmt.Errorf("invalid resident data attribute")
+			}
+			attrs = append(attrs, DataAttribute{Name: name, RealSize: int64(size), ValidSize: int64(size), Resident: append([]byte{}, attr[at:at+size]...)})
+		}
+
 		if attrType == 0x80 && nonResident {
-			if len(attr) < 56 {
+			if len(attr) < 64 {
 				return nil, nil, nil, fmt.Errorf("truncated non-resident data attribute")
 			}
 			startVCN := int64(binary.LittleEndian.Uint64(attr[16:24]))
@@ -686,10 +722,12 @@ func parseDataAttributes(record []byte) ([]DataAttribute, []attributeListRef, *n
 				return nil, nil, nil, err
 			}
 			attrs = append(attrs, DataAttribute{
-				Name:     name,
-				StartVCN: startVCN,
-				RealSize: realSize,
-				Runs:     runs,
+				Name:      name,
+				StartVCN:  startVCN,
+				RealSize:  realSize,
+				ValidSize: int64(binary.LittleEndian.Uint64(attr[56:64])),
+				Flags:     binary.LittleEndian.Uint16(attr[12:14]),
+				Runs:      runs,
 			})
 		}
 
@@ -860,28 +898,31 @@ func (v *RawVolume) ensurePathIndex(volData *NTFSVolumeData) (*mftPathIndex, err
 
 // ReadMFTRecordsBatch reads count consecutive $MFT records starting at
 // startRecord using a single underlying disk read and applies the NTFS
-// update-sequence fixup to each, returning one slice per record (nil for any
-// record whose fixup failed). This is dramatically cheaper on volumes with
+// update-sequence fixup to each, returning one slice per record and, by index, the
+// error of any record whose fixup failed: such a record is a finding for the caller
+// to report, not a gap. This is dramatically cheaper on volumes with
 // many records than reading one record at a time via ReadMFTRecord — see
 // ensurePathIndex's comment for why that matters.
-func (v *RawVolume) ReadMFTRecordsBatch(volData *NTFSVolumeData, startRecord uint64, count int) ([][]byte, error) {
+func (v *RawVolume) ReadMFTRecordsBatch(volData *NTFSVolumeData, startRecord uint64, count int) ([][]byte, map[int]error, error) {
 	if err := v.ensureMFTDataRuns(volData); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	recordSize := int64(volData.BytesPerFileRecordSegment)
 	batch, err := v.ReadLogicalFromRuns(volData, volData.mftDataRuns, int64(startRecord)*recordSize, int64(count)*recordSize)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	records := make([][]byte, count)
+	damaged := make(map[int]error)
 	for i := 0; i < count; i++ {
 		record := batch[int64(i)*recordSize : int64(i+1)*recordSize]
-		if err := ntfs.ApplyFixup(record, int(volData.BytesPerSector)); err == nil {
-			records[i] = record
+		records[i] = record
+		if err := ntfs.ApplyFixup(record, int(volData.BytesPerSector)); err != nil {
+			damaged[i] = err
 		}
 	}
-	return records, nil
+	return records, damaged, nil
 }
 
 func indexMFTRecord(index *mftPathIndex, record []byte, recordNumber uint64) {
@@ -897,6 +938,13 @@ func indexMFTRecord(index *mftPathIndex, record []byte, recordNumber uint64) {
 func parseFileNameRefs(record []byte, recordNumber uint64) ([]FileNameRef, error) {
 	if len(record) < 24 || string(record[:4]) != "FILE" {
 		return nil, fmt.Errorf("invalid file record signature")
+	}
+	// A name that overflowed into an extension record belongs to the base record, and
+	// that is where the file's data is described.
+	if len(record) >= 40 {
+		if base := binary.LittleEndian.Uint64(record[32:40]) & 0x0000FFFFFFFFFFFF; base != 0 {
+			recordNumber = base
+		}
 	}
 	attrOff := int(binary.LittleEndian.Uint16(record[20:22]))
 	var refs []FileNameRef

@@ -240,11 +240,10 @@ var analyzerOutputRatios = map[string]struct {
 	// timestamps. Measured 566.9% with enrichment on, which is the case the gate
 	// has to survive.
 	"usnjrnl_parser": {"usnjrnl", 800},
-	// EVTX shrinks rather than expands. The parser writes twelve narrow columns per
-	// event and leaves the message body out, so the CSV is a fraction of the binary
-	// log it came from — measured 23.2%, against an assumption of 400% that was
-	// reserving 1.2 GB for 74 MB of output.
-	"eventlog_parser": {"eventlog", 60},
+	// The Message column carries every event's own data, so the CSV approaches the
+	// size of the log: measured 62.7% (202 MB from 308 MiB, 361,508 events). It was
+	// 23.2% before that column was filled.
+	"eventlog_parser": {"eventlog", 100},
 	// $SDS security descriptors become SDDL text, which is more compact than the
 	// binary descriptors on a real volume: measured 40.9%.
 	"secure_sds_parser": {"secure_sds", 75},

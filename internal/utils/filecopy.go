@@ -3,6 +3,7 @@ package utils
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -220,9 +221,10 @@ func extendedLengthPath(path string) string {
 // a file that is there and could not be read is a warning. Those two look
 // identical in a file count, and only one of them means evidence was lost.
 //
-// accept selects which names to take; nil takes them all. The plain copy is
-// escalated to backup semantics once, which is free when the plain one works.
-func CopyDirFiles(srcDir, dstDir, relPrefix string, accept func(name string) bool) ([]module.FileInfo, []string, error) {
+// accept selects which names to take; nil takes them all. copyFile does the copy:
+// it is passed in because the full escalation ends in a raw volume read, which this
+// package cannot import.
+func CopyDirFiles(srcDir, dstDir, relPrefix string, accept func(name string) bool, copyFile func(src, dst string) (module.FileInfo, error)) ([]module.FileInfo, []string, error) {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return nil, nil, err
@@ -239,13 +241,14 @@ func CopyDirFiles(srcDir, dstDir, relPrefix string, accept func(name string) boo
 		src := filepath.Join(srcDir, entry.Name())
 		dst := filepath.Join(dstDir, relPath)
 
-		fi, err := SafeCopyFile(src, dst)
+		fi, err := copyFile(src, dst)
 		if err != nil {
-			fi, err = SafeCopyFileBackup(src, dst)
-			if err != nil {
+			// Windows trims these folders while they are read. One that has gone
+			// since the listing was not lost by this run.
+			if !errors.Is(err, os.ErrNotExist) {
 				warnings = append(warnings, fmt.Sprintf("%s: %v", relPath, err))
-				continue
 			}
+			continue
 		}
 
 		// Path is relative to the module directory: an offline run re-hashes an

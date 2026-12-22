@@ -84,16 +84,43 @@ func browserTableToCSV(ctx context.Context, db *sql.DB, table browserTable, path
 		rows++
 		return nil
 	})
-	if err != nil || !found || rows == 0 {
-		stream.Abort()
-		return module.FileInfo{}, 0, err
-	}
+	return finishPartialCSV(ctx, stream, found, rows, err)
+}
 
+// finishPartialCSV closes a table's CSV, keeping the rows read before a database
+// turned out to be damaged. The error is returned beside the file, so the caller
+// lists the file and still says it is incomplete.
+func finishPartialCSV(ctx context.Context, stream *csvStream, found bool, rows int, readErr error) (module.FileInfo, int, error) {
+	if !found || rows == 0 || ctx.Err() != nil {
+		stream.Abort()
+		return module.FileInfo{}, 0, readErr
+	}
 	fi, err := stream.Close()
 	if err != nil {
 		return module.FileInfo{}, 0, err
 	}
-	return fi, rows, nil
+	if readErr != nil {
+		readErr = fmt.Errorf("stopped after %d row(s): %w", rows, readErr)
+	}
+	return fi, rows, readErr
+}
+
+// noBrowserArtifacts is the result of a run where no profile had any of the
+// databases asked for. It is not a warning once something else was exported.
+const noBrowserArtifacts = "no matching browser artifacts found in any profile"
+
+// isMissingTable reports a query against a table this database does not have.
+func isMissingTable(err error) bool {
+	return strings.Contains(err.Error(), "no such table")
+}
+
+// ignoreNotExist keeps the one read failure that is not a gap: a profile that
+// never had the file.
+func ignoreNotExist(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // browserAnalyzeSQLite is the shape every SQLite-backed browser analyzer takes:
@@ -142,7 +169,7 @@ func browserAnalyzeSQLite(ctx context.Context, req module.AnalyzeRequest, outDir
 		if len(warnings) > 0 {
 			return module.AnalyzeResult{OutputPath: outDir, Error: strings.Join(warnings, "; ")}
 		}
-		return module.AnalyzeResult{OutputPath: outDir, Error: "no matching browser artifacts found in any profile"}
+		return module.AnalyzeResult{OutputPath: outDir, Error: noBrowserArtifacts}
 	}
 	result := module.AnalyzeResult{Files: files, OutputPath: outDir}
 	if len(warnings) > 0 {
@@ -170,7 +197,6 @@ func exportBrowserProfile(ctx context.Context, outDir string, profile browsercol
 			fi, _, err := browserTableToCSV(ctx, db, exported.table, path)
 			if err != nil {
 				warnings = append(warnings, fmt.Sprintf("%s/%s: %v", browserProfileLabel(profile), exported.suffix, err))
-				continue
 			}
 			if fi.Path != "" {
 				files = append(files, fi)

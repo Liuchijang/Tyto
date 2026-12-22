@@ -10,10 +10,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Liuchijang/Tyto/internal/acquisition"
 	"github.com/Liuchijang/Tyto/internal/logging"
 	"github.com/Liuchijang/Tyto/internal/module"
 	"github.com/Liuchijang/Tyto/internal/platform"
-	"github.com/Liuchijang/Tyto/internal/utils"
 )
 
 func init() { module.RegisterArtifact("eventlog", &eventLogCollector{}) }
@@ -101,8 +101,11 @@ func (c *eventLogCollector) Collect(ctx context.Context, req module.CollectReque
 		return module.CollectResult{OutputPath: outDir, Error: fmt.Errorf("resolve event log files: %w", err).Error()}
 	}
 
+	rawPool := &acquisition.RawVolumePool{}
+	defer rawPool.Close()
+
 	var allFiles []module.FileInfo
-	var errorCount int
+	var failed []string
 	for _, name := range evtxFiles {
 		select {
 		case <-ctx.Done():
@@ -111,19 +114,28 @@ func (c *eventLogCollector) Collect(ctx context.Context, req module.CollectReque
 		}
 		src := filepath.Join(evtxDir, name)
 		dst := filepath.Join(outDir, name)
-		fi, err := utils.SafeCopyFile(src, dst)
+		fi, err := rawPool.Acquire(src, dst)
 		if err != nil {
-			errorCount++
-			log.Debug(fmt.Sprintf("Failed to copy event log %s: %v", name, err))
+			// Cleared or removed since the listing. Anything else is a log this run
+			// should hold and does not.
+			if _, statErr := os.Stat(src); os.IsNotExist(statErr) {
+				log.Debug(fmt.Sprintf("Event log %s is gone: %v", name, err))
+				continue
+			}
+			failed = append(failed, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
 		allFiles = append(allFiles, fi)
 	}
 
 	if len(allFiles) == 0 {
-		return module.CollectResult{OutputPath: outDir, Error: fmt.Sprintf("no event log files collected (%d errors)", errorCount)}
+		return module.CollectResult{OutputPath: outDir, Error: fmt.Sprintf("no event log files collected: %s", strings.Join(failed, "; "))}
 	}
-	return module.CollectResult{Files: allFiles, OutputPath: outDir}
+	result := module.CollectResult{Files: allFiles, OutputPath: outDir}
+	if len(failed) > 0 {
+		result.Error = fmt.Sprintf("%d event log(s) could not be collected: %s", len(failed), strings.Join(failed, "; "))
+	}
+	return result
 }
 
 func getPriority(filename string) int {

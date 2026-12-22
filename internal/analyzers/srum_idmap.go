@@ -2,13 +2,11 @@ package analyzers
 
 import (
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
+	"github.com/Liuchijang/Tyto/internal/esedb"
 	"github.com/Liuchijang/Tyto/internal/ntfs"
-	"github.com/Velocidex/ordereddict"
-	ese "www.velocidex.com/golang/go-ese/parser"
 )
 
 // SruDbIdMapTable is what makes the rest of SRUM readable. Every provider row
@@ -30,9 +28,9 @@ type srumIDMap map[int32]string
 // applications and accounts the machine has seen — tens of thousands of short
 // strings, not a volume-sized artifact — so unlike the provider tables it is
 // held resident, which is the point: the provider tables can then stream.
-func loadSRUMIDMap(catalog *ese.Catalog) (srumIDMap, error) {
+func loadSRUMIDMap(db *esedb.DB) (srumIDMap, error) {
 	ids := make(srumIDMap, 1024)
-	err := catalog.DumpTable(srumIDMapTable, func(row *ordereddict.Dict) error {
+	damage, err := db.Walk(srumIDMapTable, func(row esedb.Row) error {
 		index, ok := srumInt32(row, "IdIndex")
 		if !ok {
 			return nil
@@ -55,6 +53,9 @@ func loadSRUMIDMap(catalog *ese.Catalog) (srumIDMap, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", srumIDMapTable, err)
+	}
+	if err := srumDamageError(damage); err != nil {
+		return ids, fmt.Errorf("%s: %w", srumIDMapTable, err)
 	}
 	return ids, nil
 }
@@ -91,29 +92,13 @@ func srumBinarySID(sid []byte) string {
 	return out.String()
 }
 
-// srumBlob pulls a binary column out of a row. The ESE reader renders binary
-// columns as a hex string, so the bytes have to be decoded back out before they
-// can be read as UTF-16 or as a SID; a column that is already text is returned
-// as its own bytes.
-func srumBlob(row *ordereddict.Dict, name string) ([]byte, bool) {
-	value, ok := row.Get(name)
-	if !ok || value == nil {
-		return nil, false
-	}
-	switch typed := value.(type) {
-	case []byte:
-		return typed, true
-	case string:
-		if decoded, err := hex.DecodeString(typed); err == nil {
-			return decoded, true
-		}
-		return []byte(typed), true
-	default:
-		return nil, false
-	}
+func srumBlob(row esedb.Row, name string) ([]byte, bool) {
+	value, _ := row.Get(name)
+	blob, ok := value.([]byte)
+	return blob, ok
 }
 
-func srumInt32(row *ordereddict.Dict, name string) (int32, bool) {
+func srumInt32(row esedb.Row, name string) (int32, bool) {
 	value, ok := row.Get(name)
 	if !ok {
 		return 0, false
@@ -132,7 +117,7 @@ func srumInt32(row *ordereddict.Dict, name string) (int32, bool) {
 	}
 }
 
-func srumUint8(row *ordereddict.Dict, name string) (uint8, bool) {
+func srumUint8(row esedb.Row, name string) (uint8, bool) {
 	value, ok := row.Get(name)
 	if !ok {
 		return 0, false
@@ -149,7 +134,7 @@ func srumUint8(row *ordereddict.Dict, name string) (uint8, bool) {
 	}
 }
 
-func srumUint64(row *ordereddict.Dict, name string) (uint64, bool) {
+func srumUint64(row esedb.Row, name string) (uint64, bool) {
 	value, ok := row.Get(name)
 	if !ok {
 		return 0, false

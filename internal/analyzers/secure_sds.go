@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,26 +36,25 @@ func (c *secureSDSParser) Analyze(ctx context.Context, req module.AnalyzeRequest
 	}
 
 	var rows [][]string
-	var parseErrs []string
+	parseErrs := sourceErrs
 	for _, src := range sources {
 		if err := ctx.Err(); err != nil {
 			return analyzerError(outDir, err)
 		}
 
-		driveRows, _, _, err := parseSecureSDSRows(src.data)
-		if err != nil {
-			parseErrs = append(parseErrs, fmt.Sprintf("%s: %v", src.drive, err))
-			continue
+		driveRows, damaged := parseSecureSDSRows(src.data)
+		if damaged > 0 {
+			parseErrs = append(parseErrs, fmt.Sprintf("%s: %d descriptor(s) damaged in both copies were not written", src.drive, damaged))
 		}
 		for _, row := range driveRows {
 			rows = append(rows, append([]string{src.drive}, row...))
 		}
 	}
 	if len(rows) == 0 {
-		return module.AnalyzeResult{OutputPath: outDir, Error: fmt.Sprintf("no SDS entries parsed: %s", strings.Join(append(sourceErrs, parseErrs...), "; "))}
+		return module.AnalyzeResult{OutputPath: outDir, Error: fmt.Sprintf("no SDS entries parsed: %s", strings.Join(parseErrs, "; "))}
 	}
 
-	return csvResult(outDir, "secure_sds_entries.csv", []string{
+	result := csvResult(outDir, "secure_sds_entries.csv", []string{
 		"Drive",
 		"StreamOffset",
 		"HeaderOffsetValue",
@@ -72,6 +72,10 @@ func (c *secureSDSParser) Analyze(ctx context.Context, req module.AnalyzeRequest
 		"SACLSize",
 		"SACLEntryCount",
 	}, rows)
+	if result.Error == "" {
+		result.Error = strings.Join(parseErrs, "; ")
+	}
+	return result
 }
 
 type secureSDSSource struct {
@@ -163,63 +167,87 @@ func readLiveSecureSDS(drive string) ([]byte, error) {
 	return data, nil
 }
 
-func parseSecureSDSRows(data []byte) ([][]string, int, int, error) {
+// sdsBlock is the unit $SDS is mirrored in: each 256 KiB of entries is followed by a
+// 256 KiB copy of the same entries.
+const sdsBlock = 0x40000
+
+// parseSecureSDSRows emits one row per descriptor and counts those neither copy holds
+// intact.
+//
+// An entry is accepted only when it names its own offset and its hash checks out.
+// Blocks are not cleared before use, so the slack after the last entry holds
+// fragments that look like headers: on one host 13 of them became rows, and the
+// length one declared skipped 86 real entries.
+func parseSecureSDSRows(data []byte) ([][]string, int) {
 	rows := make([][]string, 0, 1024)
-	offset := 0
-	parsedCount := 0
-	skippedCount := 0
+	damaged := 0
 
-	for offset+20 <= len(data) {
-		chunkEnd := offset + 16
-		if chunkEnd > len(data) {
-			chunkEnd = len(data)
+	for block := 0; block < len(data); block += 2 * sdsBlock {
+		end := min(block+sdsBlock, len(data))
+		for offset := block; offset+20 <= end; {
+			at := offset
+			entry, ok := sdsEntry(data, at, offset, end-offset)
+			if !ok {
+				at = offset + sdsBlock
+				entry, ok = sdsEntry(data, at, offset, end-offset)
+			}
+			if !ok {
+				if binary.LittleEndian.Uint64(data[offset+8:]) == uint64(offset) && binary.LittleEndian.Uint32(data[offset+4:]) != 0 {
+					damaged++
+				}
+				offset += 16
+				continue
+			}
+			rows = append(rows, sdsRow(entry, at))
+			offset += align16(len(entry))
 		}
-		if allZero(data[offset:chunkEnd]) {
-			offset += 16
-			continue
-		}
-
-		hash := binary.LittleEndian.Uint32(data[offset : offset+4])
-		securityID := binary.LittleEndian.Uint32(data[offset+4 : offset+8])
-		headerOffset := binary.LittleEndian.Uint64(data[offset+8 : offset+16])
-		entryLength := int(binary.LittleEndian.Uint32(data[offset+16 : offset+20]))
-
-		if entryLength < 20 || offset+entryLength > len(data) {
-			skippedCount++
-			offset += 16
-			continue
-		}
-
-		descriptor := data[offset+20 : offset+entryLength]
-		info, ok := parseSecurityDescriptorInfo(descriptor)
-		if !ok {
-			skippedCount++
-			offset += align16(entryLength)
-			continue
-		}
-
-		rows = append(rows, []string{
-			fmt.Sprintf("%d", offset),
-			fmt.Sprintf("%d", headerOffset),
-			fmt.Sprintf("%d", entryLength),
-			fmt.Sprintf("%d", securityID),
-			fmt.Sprintf("0x%08X", hash),
-			fmt.Sprintf("%d", len(descriptor)),
-			info.controlFlags,
-			info.ownerSID,
-			info.groupSID,
-			fmt.Sprintf("%t", info.daclPresent),
-			fmt.Sprintf("%d", info.daclSize),
-			fmt.Sprintf("%d", info.daclAceCount),
-			fmt.Sprintf("%t", info.saclPresent),
-			fmt.Sprintf("%d", info.saclSize),
-			fmt.Sprintf("%d", info.saclAceCount),
-		})
-		parsedCount++
-		offset += align16(entryLength)
 	}
+	return rows, damaged
+}
 
-	return rows, parsedCount, skippedCount, nil
+// sdsEntry returns the entry stored at position at if it is the one that belongs at
+// offset. The two differ for a mirror copy, which keeps the primary's offset.
+func sdsEntry(data []byte, at, offset, limit int) ([]byte, bool) {
+	if at+20 > len(data) || binary.LittleEndian.Uint64(data[at+8:]) != uint64(offset) {
+		return nil, false
+	}
+	length := int(binary.LittleEndian.Uint32(data[at+16:]))
+	// 20 bytes of entry header and at least the descriptor's own.
+	if length < 40 || length > limit || at+length > len(data) {
+		return nil, false
+	}
+	entry := data[at : at+length]
+	return entry, sdsHash(entry[20:]) == binary.LittleEndian.Uint32(entry)
+}
+
+// sdsHash is the checksum NTFS indexes descriptors by.
+func sdsHash(descriptor []byte) uint32 {
+	var hash uint32
+	for ; len(descriptor) >= 4; descriptor = descriptor[4:] {
+		hash = binary.LittleEndian.Uint32(descriptor) + bits.RotateLeft32(hash, 3)
+	}
+	return hash
+}
+
+func sdsRow(entry []byte, at int) []string {
+	info, _ := parseSecurityDescriptorInfo(entry[20:])
+	return []string{
+		fmt.Sprintf("%d", at),
+		fmt.Sprintf("%d", binary.LittleEndian.Uint64(entry[8:])),
+		fmt.Sprintf("%d", len(entry)),
+		fmt.Sprintf("%d", binary.LittleEndian.Uint32(entry[4:])),
+		fmt.Sprintf("0x%08X", binary.LittleEndian.Uint32(entry)),
+		fmt.Sprintf("%d", len(entry)-20),
+		info.controlFlags,
+		info.ownerSID,
+		info.groupSID,
+		fmt.Sprintf("%t", info.daclPresent),
+		fmt.Sprintf("%d", info.daclSize),
+		fmt.Sprintf("%d", info.daclAceCount),
+		fmt.Sprintf("%t", info.saclPresent),
+		fmt.Sprintf("%d", info.saclSize),
+		fmt.Sprintf("%d", info.saclAceCount),
+	}
 }
 
 type securityDescriptorInfo struct {

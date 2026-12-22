@@ -49,7 +49,10 @@ LEFT JOIN moz_places p ON p.id = b.fk
 ORDER BY b.id`)
 	if err != nil {
 		// A places schema without moz_bookmarks is not a failure.
-		return module.FileInfo{}, nil
+		if isMissingTable(err) {
+			return module.FileInfo{}, nil
+		}
+		return module.FileInfo{}, fmt.Errorf("query firefox bookmarks: %w", err)
 	}
 	defer rows.Close()
 
@@ -69,8 +72,9 @@ ORDER BY b.id`)
 		all = append(all, b)
 		byID[b.id] = b
 	}
-	if err := rows.Err(); err != nil || len(all) == 0 {
-		return module.FileInfo{}, nil
+	readErr := rows.Err()
+	if len(all) == 0 {
+		return module.FileInfo{}, readErr
 	}
 
 	stream, err := newCSVStream(filepath.Join(outDir, browserCSVName(profile, "bookmarks.csv")), []string{
@@ -101,7 +105,8 @@ ORDER BY b.id`)
 			return module.FileInfo{}, writeErr
 		}
 	}
-	return stream.Close()
+	fi, _, err := finishPartialCSV(ctx, stream, true, len(all), readErr)
+	return fi, err
 }
 
 // firefoxBookmarkPath walks parent ids up to the root.
@@ -190,7 +195,7 @@ type firefoxLoginsFile struct {
 func exportFirefoxLogins(ctx context.Context, outDir string, profile browsercollector.BrowserProfile) (module.FileInfo, error) {
 	raw, err := os.ReadFile(filepath.Join(profile.Path, "logins.json"))
 	if err != nil {
-		return module.FileInfo{}, nil
+		return module.FileInfo{}, ignoreNotExist(err)
 	}
 
 	var parsed firefoxLoginsFile

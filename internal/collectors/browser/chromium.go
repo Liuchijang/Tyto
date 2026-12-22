@@ -371,6 +371,13 @@ func discoverDirectProfile(username, browserName, family, profileDir string) []B
 		return nil
 	}
 
+	// Newer Opera releases keep profiles inside this directory, the way Chrome does.
+	if _, err := os.Stat(filepath.Join(profileDir, "History")); err != nil {
+		if nested := discoverChromiumProfilesInUserData(username, browserName, profileDir); len(nested) > 0 {
+			return nested
+		}
+	}
+
 	return []BrowserProfile{{
 		Browser: browserName,
 		Family:  family,
@@ -417,6 +424,11 @@ func buildProfileFromPath(path string) (BrowserProfile, bool) {
 	}
 
 	user, ok := userFromProfilePath(clean, platform.ProfilesDirectory())
+	// Asked second but believed first: it also knows the profiles kept elsewhere,
+	// and the name they were given when two share one.
+	if profile, found := platform.ProfileFor(clean); found {
+		user, ok = profile.Name, true
+	}
 	if !ok {
 		return BrowserProfile{}, false
 	}
@@ -543,7 +555,7 @@ func looksLikeChromiumProfile(profileDir, name string) bool {
 // keeping two copies of it meant a fix to one family's copy loop silently
 // skipping the other.
 func collectProfile(ctx context.Context, outDir string, profile BrowserProfile, rawCtx *acquisition.RawVolumePool) ([]module.FileInfo, []string, error) {
-	evidenceFiles, evidenceDirs := chromiumEvidenceFiles, chromiumEvidenceDirs
+	evidenceFiles, evidenceDirs := withSQLiteSidecars(chromiumEvidenceFiles), chromiumEvidenceDirs
 	if profile.Family == browserFamilyFirefox {
 		evidenceFiles, evidenceDirs = firefoxEvidenceFiles, firefoxEvidenceDirs
 	}
@@ -573,10 +585,16 @@ func collectProfile(ctx context.Context, outDir string, profile BrowserProfile, 
 	if profile.Family != browserFamilyFirefox {
 		// Local State holds the profile-to-account mapping and the DPAPI-wrapped
 		// key the cookie/login databases are encrypted with, and it lives in the
-		// User Data root rather than in the profile.
+		// User Data root rather than in the profile. Opera's profile is its root.
 		localState := filepath.Join(filepath.Dir(profile.Path), "Local State")
-		if fi, err := copyBrowserFile(localState, filepath.Join(profileRoot, "Local State"), filepath.Join(profileRel, "Local State"), rawCtx); err == nil {
+		if _, err := os.Stat(localState); err != nil {
+			localState = filepath.Join(profile.Path, "Local State")
+		}
+		fi, err := copyBrowserFile(localState, filepath.Join(profileRoot, "Local State"), filepath.Join(profileRel, "Local State"), rawCtx)
+		if err == nil {
 			files = append(files, fi)
+		} else if !os.IsNotExist(err) {
+			warnings = append(warnings, fmt.Sprintf("Local State: %v", err))
 		}
 	}
 
@@ -606,7 +624,7 @@ func collectProfile(ctx context.Context, outDir string, profile BrowserProfile, 
 		default:
 		}
 
-		dirFiles, err := copyBrowserDir(filepath.Join(profile.Path, relDir), filepath.Join(profileRoot, relDir), filepath.Join(profileRel, relDir), rawCtx)
+		dirFiles, dirWarnings, err := copyBrowserDir(filepath.Join(profile.Path, relDir), filepath.Join(profileRoot, relDir), filepath.Join(profileRel, relDir), rawCtx)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				warnings = append(warnings, fmt.Sprintf("%s: %v", relDir, err))
@@ -614,14 +632,16 @@ func collectProfile(ctx context.Context, outDir string, profile BrowserProfile, 
 			continue
 		}
 		files = append(files, dirFiles...)
+		warnings = append(warnings, dirWarnings...)
 	}
 
 	if profile.Family != browserFamilyFirefox {
-		manifests, err := copyExtensionManifests(ctx, profile.Path, profileRoot, profileRel, rawCtx)
+		manifests, manifestWarnings, err := copyExtensionManifests(ctx, profile.Path, profileRoot, profileRel, rawCtx)
 		if err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("Extensions: %v", err))
 		}
 		files = append(files, manifests...)
+		warnings = append(warnings, manifestWarnings...)
 	}
 
 	if len(files) == 0 {
@@ -646,17 +666,19 @@ func collectProfile(ctx context.Context, outDir string, profile BrowserProfile, 
 //
 // _locales/<locale>/messages.json comes along because a manifest may name itself
 // "__MSG_appName__" and the real name only exists in the message catalogue.
-func copyExtensionManifests(ctx context.Context, profilePath, profileRoot, profileRel string, rawCtx *acquisition.RawVolumePool) ([]module.FileInfo, error) {
+func copyExtensionManifests(ctx context.Context, profilePath, profileRoot, profileRel string, rawCtx *acquisition.RawVolumePool) ([]module.FileInfo, []string, error) {
 	extensionsRoot := filepath.Join(profilePath, "Extensions")
 	if _, err := os.Stat(extensionsRoot); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var files []module.FileInfo
+	var warnings []string
 	// Depth 3 covers <id>/<version>/manifest.json and
 	// <id>/<version>/_locales/<locale>/messages.json.
 	err := filepath.WalkDir(extensionsRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			warnings = append(warnings, fmt.Sprintf("Extensions: %v", walkErr))
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -676,12 +698,15 @@ func copyExtensionManifests(ctx context.Context, profilePath, profileRoot, profi
 		}
 		fi, err := copyBrowserFile(path, filepath.Join(profileRoot, rel), filepath.Join(profileRel, rel), rawCtx)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				warnings = append(warnings, fmt.Sprintf("%s: %v", rel, err))
+			}
 			return nil
 		}
 		files = append(files, fi)
 		return nil
 	})
-	return files, err
+	return files, warnings, err
 }
 
 func copyBrowserFile(src, dst, relPath string, rawCtx *acquisition.RawVolumePool) (module.FileInfo, error) {
@@ -689,46 +714,45 @@ func copyBrowserFile(src, dst, relPath string, rawCtx *acquisition.RawVolumePool
 		return module.FileInfo{}, err
 	}
 
-	fi, err := utils.SafeCopyFile(src, dst)
-	if err == nil {
-		fi.Path = relPath
-		return fi, nil
+	fi, err := rawCtx.Acquire(src, dst)
+	if err != nil {
+		return module.FileInfo{}, err
 	}
-
-	fi, err = utils.SafeCopyFileBackup(src, dst)
-	if err == nil {
-		fi.Path = relPath
-		return fi, nil
-	}
-
-	// Both Win32 copy paths failed (likely a share-mode lock — see rawCtx above).
-	if rawCtx != nil {
-		if _, rawErr := rawCtx.CopyFile(src, dst); rawErr == nil {
-			if rawFi, fiErr := utils.FileInfoFromPath(dst); fiErr == nil {
-				rawFi.Path = relPath
-				return rawFi, nil
-			}
-		}
-	}
-	return module.FileInfo{}, err
+	fi.Path = relPath
+	return fi, nil
 }
 
-func copyBrowserDir(srcDir, dstDir, relDir string, rawCtx *acquisition.RawVolumePool) ([]module.FileInfo, error) {
+// withSQLiteSidecars adds the files that hold a database's most recent writes.
+//
+// They are part of the database: DIPS runs in WAL mode, where new rows live only
+// in the -wal until a checkpoint, and a copy taken mid-transaction without its
+// -journal opens cleanly and shows uncommitted rows as if they were real. Most
+// names on the list are not SQLite or have no sidecar at that moment, and an
+// absent file is already the quiet case.
+func withSQLiteSidecars(names []string) []string {
+	out := make([]string, 0, len(names)*4)
+	for _, name := range names {
+		out = append(out, name, name+"-journal", name+"-wal", name+"-shm")
+	}
+	return out
+}
+
+func copyBrowserDir(srcDir, dstDir, relDir string, rawCtx *acquisition.RawVolumePool) ([]module.FileInfo, []string, error) {
 	info, err := os.Stat(srcDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", srcDir)
+		return nil, nil, fmt.Errorf("%s is not a directory", srcDir)
 	}
 
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var files []module.FileInfo
-	var copied bool
+	var warnings []string
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -739,21 +763,23 @@ func copyBrowserDir(srcDir, dstDir, relDir string, rawCtx *acquisition.RawVolume
 		dst := filepath.Join(dstDir, entry.Name())
 		fi, copyErr := copyBrowserFile(src, dst, relPath, rawCtx)
 		if copyErr != nil {
+			// LevelDB replaces its files while the browser runs, so one that has
+			// gone since the listing is not a failure.
+			if !os.IsNotExist(copyErr) {
+				warnings = append(warnings, fmt.Sprintf("%s: %v", filepath.Join(filepath.Base(srcDir), entry.Name()), copyErr))
+			}
 			continue
 		}
 		files = append(files, fi)
-		copied = true
 	}
 
-	if !copied {
-		return nil, fmt.Errorf("no files copied from %s", srcDir)
-	}
-
-	return files, nil
+	return files, warnings, nil
 }
 
 func outputDirName(name string) string {
-	return strings.ReplaceAll(output.SanitizeDirNameForExport(name), " ", "_")
+	// Spaces stay: analyzers read the user and profile names back from the path,
+	// and an account reported as John_Doe joins with nothing else in the run.
+	return output.SanitizeDirNameForExport(name)
 }
 
 // EstimatedBytes sums the artifacts actually present in the selected profiles, so
@@ -768,7 +794,7 @@ func (c *browserCollector) EstimatedBytes() int64 {
 	// is not there, so a Chromium profile simply contributes nothing for the
 	// Firefox names and the estimate needs no per-family branch.
 	names := make([]string, 0, len(chromiumEvidenceFiles)+len(chromiumEvidenceDirs)+len(firefoxEvidenceFiles)+len(firefoxEvidenceDirs))
-	names = append(names, chromiumEvidenceFiles...)
+	names = append(names, withSQLiteSidecars(chromiumEvidenceFiles)...)
 	names = append(names, chromiumEvidenceDirs...)
 	names = append(names, firefoxEvidenceFiles...)
 	names = append(names, firefoxEvidenceDirs...)

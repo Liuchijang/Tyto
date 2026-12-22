@@ -255,7 +255,14 @@ public static class FirEvtx
                     query.ReverseDirection = false;
                     reader = new EventLogReader(query);
                 }
-                catch { TryDelete(path); continue; }
+                catch (Exception ex)
+                {
+                    ReadFailed(fileName, "not readable: " + ex.Message);
+                    TryDelete(path);
+                    continue;
+                }
+                long before = rows;
+                int unreadable = 0;
 
                 using (reader)
                 {
@@ -263,7 +270,11 @@ public static class FirEvtx
                     {
                         EventRecord rec;
                         try { rec = reader.ReadEvent(); }
-                        catch { break; }
+                        catch (Exception ex)
+                        {
+                            ReadFailed(fileName, "stopped after " + (rows - before).ToString(CultureInfo.InvariantCulture) + " event(s): " + ex.Message);
+                            break;
+                        }
                         if (rec == null) break;
 
                         using (rec)
@@ -296,10 +307,12 @@ public static class FirEvtx
                                 w.WriteLine(sb.ToString());
                                 rows++;
                             }
-                            catch { }
+                            catch (IOException) { throw; }
+                            catch { unreadable++; }
                         }
                     }
                 }
+                if (unreadable > 0) ReadFailed(fileName, unreadable.ToString(CultureInfo.InvariantCulture) + " event(s) could not be rendered");
                 // The staged copy is deleted as soon as its log is parsed, so peak
                 // extra disk is one log rather than the whole winevt\Logs directory.
                 TryDelete(path);
@@ -394,6 +407,12 @@ public static class FirEvtx
         sb.Append(key).Append('=').Append(value);
     }
 
+    // A log read short looks like a quiet one in the CSV, so the run has to say so.
+    static void ReadFailed(string name, string reason)
+    {
+        Console.WriteLine("TYTO-READ-FAILED\t" + name + "\t" + reason.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' '));
+    }
+
     static void TryDelete(string path)
     {
         DeleteFileW(Long(path));
@@ -422,6 +441,9 @@ try {
 	if skipped := describeStagingFailures(output); skipped != "" {
 		warnings = append(warnings, skipped)
 	}
+	if partial := describeReadFailures(output); partial != "" {
+		warnings = append(warnings, partial)
+	}
 
 	if runErr != nil {
 		files, fileErr := utils.CollectGeneratedCSVs(outDir)
@@ -447,24 +469,42 @@ try {
 // stageFailureMarker is what the embedded C# prints for a log it could not copy.
 const stageFailureMarker = "TYTO-STAGE-FAILED\t"
 
+// readFailureMarker is what it prints for a log it could not read to the end.
+const readFailureMarker = "TYTO-READ-FAILED\t"
+
 // describeStagingFailures turns those lines into one warning for the run summary.
 func describeStagingFailures(output string) string {
-	var skipped []string
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if !strings.HasPrefix(line, stageFailureMarker) {
-			continue
-		}
-		parts := strings.SplitN(strings.TrimPrefix(line, stageFailureMarker), "\t", 2)
-		if len(parts) == 2 {
-			skipped = append(skipped, fmt.Sprintf("%s (%s)", parts[0], parts[1]))
-			continue
-		}
-		skipped = append(skipped, parts[0])
-	}
+	skipped := markedLogs(output, stageFailureMarker)
 	if len(skipped) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("%d event log(s) could not be copied for parsing and were not read: %s",
 		len(skipped), strings.Join(skipped, "; "))
+}
+
+func describeReadFailures(output string) string {
+	partial := markedLogs(output, readFailureMarker)
+	if len(partial) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d event log(s) could not be read in full, so events are missing: %s",
+		len(partial), strings.Join(partial, "; "))
+}
+
+// markedLogs collects the "name (reason)" pairs printed behind a marker.
+func markedLogs(output, marker string) []string {
+	var logs []string
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if !strings.HasPrefix(line, marker) {
+			continue
+		}
+		parts := strings.SplitN(strings.TrimPrefix(line, marker), "\t", 2)
+		if len(parts) == 2 {
+			logs = append(logs, fmt.Sprintf("%s (%s)", parts[0], parts[1]))
+			continue
+		}
+		logs = append(logs, parts[0])
+	}
+	return logs
 }

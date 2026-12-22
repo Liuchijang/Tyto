@@ -1,6 +1,7 @@
 package analyzers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,7 +37,7 @@ var chromiumMediaHistoryTable = browserTable{
 		rawColumn("watch_time_s"),
 		rawColumn("has_video"),
 		rawColumn("has_audio"),
-		unixSecondsColumn("last_updated_time_s", "LastUpdatedUTC"),
+		chromiumSecondsColumn("last_updated_time_s", "LastUpdatedUTC"),
 	},
 }
 
@@ -132,7 +133,6 @@ func (c *browserProfileParser) Analyze(ctx context.Context, req module.AnalyzeRe
 			fi, err := export.run(ctx, outDir, profile)
 			if err != nil {
 				warnings = append(warnings, fmt.Sprintf("%s: %s %v", label, export.name, err))
-				continue
 			}
 			if fi.Path != "" {
 				files = append(files, fi)
@@ -153,6 +153,9 @@ func (c *browserProfileParser) Analyze(ctx context.Context, req module.AnalyzeRe
 		}},
 	})
 	files = append(files, sqlResult.Files...)
+	if sqlResult.Error != "" && sqlResult.Error != noBrowserArtifacts {
+		warnings = append(warnings, sqlResult.Error)
+	}
 
 	if len(files) == 0 {
 		if len(warnings) > 0 {
@@ -194,7 +197,7 @@ func exportChromiumBookmarks(ctx context.Context, outDir string, profile browser
 	path := filepath.Join(profile.Path, "Bookmarks")
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return module.FileInfo{}, nil
+		return module.FileInfo{}, ignoreNotExist(err)
 	}
 
 	var parsed bookmarkFile
@@ -276,25 +279,94 @@ func parseBookmarkTime(value string) int64 {
 // extensionManifest is the part of an extension's manifest that identifies it and
 // says what it may do.
 type extensionManifest struct {
-	Name            string   `json:"name"`
-	ShortName       string   `json:"short_name"`
-	Description     string   `json:"description"`
-	Version         string   `json:"version"`
-	ManifestVersion int      `json:"manifest_version"`
-	DefaultLocale   string   `json:"default_locale"`
-	UpdateURL       string   `json:"update_url"`
-	Permissions     []string `json:"permissions"`
-	HostPermissions []string `json:"host_permissions"`
+	Name            string       `json:"name"`
+	ShortName       string       `json:"short_name"`
+	Description     string       `json:"description"`
+	Version         string       `json:"version"`
+	ManifestVersion int          `json:"manifest_version"`
+	DefaultLocale   string       `json:"default_locale"`
+	UpdateURL       string       `json:"update_url"`
+	Permissions     manifestList `json:"permissions"`
+	HostPermissions manifestList `json:"host_permissions"`
 	// Content scripts are what an extension injects into pages, which is the
 	// field that matters when an extension is the intrusion vector.
 	ContentScripts []struct {
-		Matches []string `json:"matches"`
-		JS      []string `json:"js"`
+		Matches manifestList `json:"matches"`
+		JS      manifestList `json:"js"`
 	} `json:"content_scripts"`
 	Background struct {
-		ServiceWorker string   `json:"service_worker"`
-		Scripts       []string `json:"scripts"`
+		ServiceWorker string       `json:"service_worker"`
+		Scripts       manifestList `json:"scripts"`
 	} `json:"background"`
+}
+
+// manifestList reads a list whose entries are normally strings. A permission may
+// also be an object, such as {"fileSystem": ["write"]}; that one is kept as JSON.
+type manifestList []string
+
+func (l *manifestList) UnmarshalJSON(data []byte) error {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return err
+	}
+	*l = nil
+	for _, entry := range entries {
+		var text string
+		if json.Unmarshal(entry, &text) != nil {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, entry); err != nil {
+				return err
+			}
+			text = compact.String()
+		}
+		*l = append(*l, text)
+	}
+	return nil
+}
+
+// parseExtensionManifest reads a manifest the way Chrome does, which accepts a
+// byte order mark and // or /* */ comments.
+func parseExtensionManifest(raw []byte) (extensionManifest, error) {
+	var manifest extensionManifest
+	err := json.Unmarshal(stripJSONComments(raw), &manifest)
+	return manifest, err
+}
+
+func stripJSONComments(raw []byte) []byte {
+	raw = bytes.TrimPrefix(raw, []byte("\xEF\xBB\xBF"))
+	out := make([]byte, 0, len(raw))
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case inString:
+			out = append(out, c)
+			if c == '\\' && i+1 < len(raw) {
+				i++
+				out = append(out, raw[i])
+			} else if c == '"' {
+				inString = false
+			}
+		case c == '"':
+			inString = true
+			out = append(out, c)
+		case bytes.HasPrefix(raw[i:], []byte("//")):
+			end := bytes.IndexByte(raw[i:], '\n')
+			if end < 0 {
+				return out
+			}
+			i += end - 1
+		case bytes.HasPrefix(raw[i:], []byte("/*")):
+			end := bytes.Index(raw[i+2:], []byte("*/"))
+			if end < 0 {
+				return out
+			}
+			i += end + 3
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // localeMessages is the message catalogue an extension uses when its manifest
@@ -314,6 +386,7 @@ func exportChromiumExtensions(ctx context.Context, outDir string, profile browse
 		"ExtensionId", "Version", "Name", "ShortName", "Description", "ManifestVersion",
 		"UpdateURL", "Permissions", "HostPermissions", "ContentScriptMatches",
 		"ContentScriptFiles", "BackgroundServiceWorker", "BackgroundScripts", "ManifestPath",
+		"ParseError",
 	})
 	if err != nil {
 		return module.FileInfo{}, err
@@ -344,12 +417,25 @@ func exportChromiumExtensions(ctx context.Context, outDir string, profile browse
 			}
 			versionDir := filepath.Join(root, id.Name(), version.Name())
 			manifestPath := filepath.Join(versionDir, "manifest.json")
+			relPath := filepath.Join("Extensions", id.Name(), version.Name(), "manifest.json")
 			raw, err := os.ReadFile(manifestPath)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			var manifest extensionManifest
-			if err := json.Unmarshal(raw, &manifest); err != nil {
+			if err == nil {
+				manifest, err = parseExtensionManifest(raw)
+			}
+			if err != nil {
+				// The extension is installed whether or not its manifest reads, and
+				// a malformed one is not a reason to leave it off the list.
+				record := make([]string, 15)
+				record[0], record[13], record[14] = id.Name(), relPath, err.Error()
+				if writeErr := stream.Write(record); writeErr != nil {
+					stream.Abort()
+					return module.FileInfo{}, writeErr
+				}
+				rows++
 				continue
 			}
 
@@ -374,7 +460,8 @@ func exportChromiumExtensions(ctx context.Context, outDir string, profile browse
 				strings.Join(scripts, "; "),
 				manifest.Background.ServiceWorker,
 				strings.Join(manifest.Background.Scripts, "; "),
-				filepath.Join("Extensions", id.Name(), version.Name(), "manifest.json"),
+				relPath,
+				"",
 			}); writeErr != nil {
 				stream.Abort()
 				return module.FileInfo{}, writeErr
@@ -488,6 +575,7 @@ func exportChromiumPreferences(ctx context.Context, outDir string, profile brows
 	}
 
 	rows := 0
+	var failures []error
 	for _, name := range []string{"Preferences", "Secure Preferences"} {
 		if err := ctx.Err(); err != nil {
 			stream.Abort()
@@ -495,10 +583,14 @@ func exportChromiumPreferences(ctx context.Context, outDir string, profile brows
 		}
 		raw, err := os.ReadFile(filepath.Join(profile.Path, name))
 		if err != nil {
+			if ignoreNotExist(err) != nil {
+				failures = append(failures, err)
+			}
 			continue
 		}
 		var tree map[string]any
 		if err := json.Unmarshal(raw, &tree); err != nil {
+			failures = append(failures, fmt.Errorf("parse %s: %w", name, err))
 			continue
 		}
 		for _, key := range preferenceKeys {
@@ -525,9 +617,13 @@ func exportChromiumPreferences(ctx context.Context, outDir string, profile brows
 
 	if rows == 0 {
 		stream.Abort()
-		return module.FileInfo{}, nil
+		return module.FileInfo{}, errors.Join(failures...)
 	}
-	return stream.Close()
+	fi, err := stream.Close()
+	if err != nil {
+		return module.FileInfo{}, err
+	}
+	return fi, errors.Join(failures...)
 }
 
 // lookupPreference walks a dotted path through the decoded JSON tree.

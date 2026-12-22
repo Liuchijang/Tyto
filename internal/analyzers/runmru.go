@@ -49,26 +49,12 @@ func (c *runMRUParser) Analyze(ctx context.Context, req module.AnalyzeRequest) m
 		return module.AnalyzeResult{OutputPath: outDir, Error: "no NTUSER.DAT sources found in collected registry output or live registry"}
 	}
 
-	rows := make([]runMRURow, 0, 128)
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return analyzerError(outDir, err)
-		}
-
-		hive, err := openUserHiveSource(source)
-		if err != nil {
-			continue
-		}
-		sourceRows, err := parseRunMRUFromRoot(hive, source)
-		hive.Close()
-		if err != nil {
-			continue
-		}
-		rows = append(rows, sourceRows...)
+	rows, warnings, err := parseUserHives(ctx, sources, parseRunMRUFromRoot)
+	if err != nil {
+		return analyzerError(outDir, err)
 	}
-
 	if len(rows) == 0 {
-		return module.AnalyzeResult{OutputPath: outDir, Error: "no RunMRU entries parsed"}
+		return noEntries(outDir, "RunMRU", warnings)
 	}
 
 	sort.Slice(rows, func(i, j int) bool {
@@ -101,7 +87,7 @@ func (c *runMRUParser) Analyze(ctx context.Context, req module.AnalyzeRequest) m
 			row.KeyLastWriteTimestamp,
 		})
 	}
-	return csvResult(outDir, "runmru_entries.csv", []string{
+	return withWarnings(csvResult(outDir, "runmru_entries.csv", []string{
 		"Username",
 		"HiveSource",
 		"KeyPath",
@@ -110,7 +96,7 @@ func (c *runMRUParser) Analyze(ctx context.Context, req module.AnalyzeRequest) m
 		"Command",
 		"MRUList",
 		"KeyLastWriteTimestamp",
-	}, csvRows)
+	}, csvRows), warnings)
 }
 
 func parseRunMRUFromRoot(root registryKey, source userHiveSource) ([]runMRURow, error) {

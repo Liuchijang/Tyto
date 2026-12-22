@@ -177,11 +177,9 @@ func exportChromiumDownloads(ctx context.Context, db *sql.DB, outDir string, pro
 		return module.FileInfo{}, err
 	}
 
-	chains, err := loadDownloadURLChains(ctx, db)
-	if err != nil {
-		// Losing the chain costs one column, not the export.
-		chains = nil
-	}
+	// Losing the chain costs one column, not the export; the error is reported
+	// beside the file.
+	chains, chainErr := loadDownloadURLChains(ctx, db)
 
 	idIndex := -1
 	for i, column := range chromiumDownloadsTable.columns {
@@ -209,11 +207,11 @@ func exportChromiumDownloads(ctx context.Context, db *sql.DB, outDir string, pro
 		rows++
 		return nil
 	})
-	if err != nil || !found || rows == 0 {
-		stream.Abort()
-		return module.FileInfo{}, err
+	if err == nil {
+		err = chainErr
 	}
-	return stream.Close()
+	fi, _, err := finishPartialCSV(ctx, stream, found, rows, err)
+	return fi, err
 }
 
 func loadDownloadURLChains(ctx context.Context, db *sql.DB) (map[string][]string, error) {
@@ -260,7 +258,10 @@ func exportFirefoxDownloads(ctx context.Context, db *sql.DB, outDir string, prof
 	rows, err := db.QueryContext(ctx, firefoxDownloadsQuery)
 	if err != nil {
 		// An older places schema without these annotation tables is not a failure.
-		return module.FileInfo{}, nil
+		if isMissingTable(err) {
+			return module.FileInfo{}, nil
+		}
+		return module.FileInfo{}, fmt.Errorf("query firefox downloads: %w", err)
 	}
 	defer rows.Close()
 
@@ -295,9 +296,6 @@ func exportFirefoxDownloads(ctx context.Context, db *sql.DB, outDir string, prof
 		}
 		count++
 	}
-	if err := rows.Err(); err != nil || count == 0 {
-		stream.Abort()
-		return module.FileInfo{}, nil
-	}
-	return stream.Close()
+	fi, _, err := finishPartialCSV(ctx, stream, true, count, rows.Err())
+	return fi, err
 }

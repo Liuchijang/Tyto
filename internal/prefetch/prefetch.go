@@ -377,7 +377,11 @@ func readReferences(body []byte, chosen layout) ([]Volume, []string) {
 		if fits(body, pathOffset, pathChars*2) {
 			volume.DevicePath = utf16String(body[pathOffset : pathOffset+pathChars*2])
 		}
-		volume.FileRefCount = int(le32(body, entry+0x18)) / 8
+		// The block of file references opens with a version and the count. Its size in
+		// bytes covers that header too, so dividing it by eight reads two high.
+		if references := volumesOffset + int(le32(body, entry+0x14)); fits(body, references, 8) {
+			volume.FileRefCount = int(le32(body, references+4))
+		}
 
 		directoryOffset := volumesOffset + int(le32(body, entry+0x1C))
 		directoryCount := int(le32(body, entry+0x20))

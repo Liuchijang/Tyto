@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Liuchijang/Tyto/internal/acquisition"
 	"github.com/Liuchijang/Tyto/internal/logging"
 	"github.com/Liuchijang/Tyto/internal/module"
 	"github.com/Liuchijang/Tyto/internal/platform"
@@ -75,6 +76,9 @@ func (c *recentFilesCollector) Collect(ctx context.Context, req module.CollectRe
 		return module.CollectResult{OutputPath: outDir, Error: fmt.Errorf("list user profiles: %w", err).Error()}
 	}
 
+	rawPool := &acquisition.RawVolumePool{}
+	defer rawPool.Close()
+
 	var files []module.FileInfo
 	var warnings []string
 	for _, user := range users {
@@ -86,7 +90,7 @@ func (c *recentFilesCollector) Collect(ctx context.Context, req module.CollectRe
 			srcDir := filepath.Join(user.Path, source.RelPath)
 			relPrefix := filepath.Join("users", user.Name, source.Name)
 
-			collected, dirWarnings, err := utils.CopyDirFiles(srcDir, outDir, relPrefix, IsShellLinkName)
+			collected, dirWarnings, err := utils.CopyDirFiles(srcDir, outDir, relPrefix, IsShellLinkName, rawPool.Acquire)
 			if err != nil {
 				// A folder that is not there is an account that has opened nothing
 				// through that path, which is a fact about the host and not a failure.

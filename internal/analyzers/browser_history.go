@@ -67,13 +67,27 @@ func (c *browserHistoryParser) Analyze(ctx context.Context, req module.AnalyzeRe
 			return analyzerError(outDir, err)
 		}
 
-		rows, err := parseBrowserProfileHistory(outDir, source.Profile)
+		// Downloads come out of the same database, so they are exported here rather
+		// than by a module that would copy it a second time. They do not depend on
+		// the visits: clearing the history can leave downloads behind, and those are
+		// then all that is left.
+		downloads, err := exportProfileDownloads(ctx, outDir, source.Profile)
 		if err != nil {
-			parseErrors = append(parseErrors, err.Error())
-			continue
+			parseErrors = append(parseErrors, fmt.Sprintf("%s: downloads %v", browserProfileLabel(source.Profile), err))
+		}
+		if downloads.Path != "" {
+			files = append(files, downloads)
+		}
+
+		database, rows, err := parseBrowserProfileHistory(outDir, source.Profile)
+		if err != nil {
+			parseErrors = append(parseErrors, fmt.Sprintf("%s: %v", browserProfileLabel(source.Profile), err))
+		} else if len(rows) == 0 && database != "" {
+			// Never used and cleared look the same here, so it is said rather than
+			// left to be read off a file that is not there.
+			parseErrors = append(parseErrors, fmt.Sprintf("%s: %s holds no visits", browserProfileLabel(source.Profile), database))
 		}
 		if len(rows) == 0 {
-			parseErrors = append(parseErrors, fmt.Sprintf("%s/%s/%s: no browser history entries parsed", source.Profile.User, source.Profile.Browser, source.Profile.Name))
 			continue
 		}
 
@@ -123,15 +137,6 @@ func (c *browserHistoryParser) Analyze(ctx context.Context, req module.AnalyzeRe
 			continue
 		}
 		files = append(files, fi)
-
-		// Downloads come out of the same database, so they are exported here
-		// rather than by a module that would copy it a second time.
-		downloads, err := exportProfileDownloads(ctx, outDir, source.Profile)
-		if err != nil {
-			parseErrors = append(parseErrors, fmt.Sprintf("%s: downloads %v", browserProfileLabel(source.Profile), err))
-		} else if downloads.Path != "" {
-			files = append(files, downloads)
-		}
 	}
 
 	if len(files) == 0 {
@@ -141,7 +146,7 @@ func (c *browserHistoryParser) Analyze(ctx context.Context, req module.AnalyzeRe
 		return module.AnalyzeResult{OutputPath: outDir, Error: "no browser history entries parsed"}
 	}
 
-	return module.AnalyzeResult{Files: files, OutputPath: outDir}
+	return module.AnalyzeResult{Files: files, OutputPath: outDir, Error: strings.Join(parseErrors, "; ")}
 }
 
 func resolveBrowserProfileSources(req module.AnalyzeRequest) ([]browserProfileSource, error) {
@@ -235,14 +240,23 @@ func inferBrowserFamily(browserName, profileDir string) string {
 	return "chromium"
 }
 
-func parseBrowserProfileHistory(outDir string, profile browsercollector.BrowserProfile) ([]browserHistoryRow, error) {
-	if rows, err := parseChromiumHistory(outDir, profile); err == nil && len(rows) > 0 {
-		return rows, nil
+// parseBrowserProfileHistory reads the visits of a profile and names the database
+// they came from, which is empty when the profile has none.
+func parseBrowserProfileHistory(outDir string, profile browsercollector.BrowserProfile) (string, []browserHistoryRow, error) {
+	for _, candidate := range []struct {
+		database string
+		parse    func(string, browsercollector.BrowserProfile) ([]browserHistoryRow, error)
+	}{
+		{"History", parseChromiumHistory},
+		{"places.sqlite", parseFirefoxHistory},
+	} {
+		if _, err := os.Stat(filepath.Join(profile.Path, candidate.database)); err != nil {
+			continue
+		}
+		rows, err := candidate.parse(outDir, profile)
+		return candidate.database, rows, err
 	}
-	if rows, err := parseFirefoxHistory(outDir, profile); err == nil && len(rows) > 0 {
-		return rows, nil
-	}
-	return nil, fmt.Errorf("%s/%s/%s: no supported browser history database found", profile.User, profile.Browser, profile.Name)
+	return "", nil, nil
 }
 
 func parseChromiumHistory(outDir string, profile browsercollector.BrowserProfile) ([]browserHistoryRow, error) {
@@ -265,7 +279,7 @@ func parseChromiumHistory(outDir string, profile browsercollector.BrowserProfile
 
 	query := `
 SELECT
-    urls.url,
+    COALESCE(urls.url, ''),
     COALESCE(urls.title, ''),
     COALESCE(urls.visit_count, 0),
     COALESCE(urls.typed_count, 0),
@@ -307,7 +321,7 @@ ORDER BY visits.visit_time DESC
 		})
 	}
 	if err := rs.Err(); err != nil {
-		return nil, fmt.Errorf("read chromium history rows: %w", err)
+		return rows, fmt.Errorf("read chromium history rows, stopped after %d: %w", len(rows), err)
 	}
 
 	return rows, nil
@@ -333,7 +347,7 @@ func parseFirefoxHistory(outDir string, profile browsercollector.BrowserProfile)
 
 	query := `
 SELECT
-    moz_places.url,
+    COALESCE(moz_places.url, ''),
     COALESCE(moz_places.title, ''),
     COALESCE(moz_places.visit_count, 0),
     COALESCE(moz_places.last_visit_date, 0),
@@ -374,7 +388,7 @@ ORDER BY moz_historyvisits.visit_date DESC
 		})
 	}
 	if err := rs.Err(); err != nil {
-		return nil, fmt.Errorf("read firefox history rows: %w", err)
+		return rows, fmt.Errorf("read firefox history rows, stopped after %d: %w", len(rows), err)
 	}
 
 	return rows, nil
@@ -410,7 +424,12 @@ func prepareSQLiteWorkingCopy(outDir string, sourceDB string) (string, func(), e
 		}
 		targetSidecar := filepath.Join(tempDir, filepath.Base(sidecar))
 		if _, err := utils.SafeCopyFile(sidecar, targetSidecar); err != nil {
-			_, _ = utils.SafeCopyFileBackup(sidecar, targetSidecar)
+			// Without its -wal or -journal the database opens cleanly and shows
+			// missing or uncommitted rows, so this is a failure, not a detail.
+			if _, err := utils.SafeCopyFileBackup(sidecar, targetSidecar); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("copy %s: %w", sidecar, err)
+			}
 		}
 	}
 
@@ -418,7 +437,7 @@ func prepareSQLiteWorkingCopy(outDir string, sourceDB string) (string, func(), e
 }
 
 func sqliteSidecarPaths(sourceDB string) []string {
-	return []string{sourceDB + "-wal", sourceDB + "-shm"}
+	return []string{sourceDB + "-journal", sourceDB + "-wal", sourceDB + "-shm"}
 }
 
 func chromiumTimeString(value int64) string {
