@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/Liuchijang/Tyto/internal/module"
 )
@@ -26,13 +29,29 @@ func RunPowerShell(ctx context.Context, script string) error {
 // to parse, and a log it had to skip has to reach the run summary. Discarding the
 // output on success would make that decision invisible.
 func RunPowerShellOutput(ctx context.Context, script string) (string, error) {
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	output, err := cmd.CombinedOutput()
+	output, err := powerShellCommand(ctx, script).CombinedOutput()
 	if err != nil {
 		return string(output), fmt.Errorf("powershell failed: %w\nOutput: %s", err, string(output))
 	}
 	return string(output), nil
 }
+
+// powerShellCommand gives the child a hidden console of its own.
+//
+// Sharing Tyto's changed the window under the TUI: on a console set to UTF-8, which
+// console.Ensure does, powershell.exe switches the font to the raster "Terminal" as it
+// starts, and nothing switches it back. Measured 2026-12-22: Consolas 8x16 before,
+// Terminal 8x12 after.
+//
+// The new console starts on the OEM code page, so UTF-8 is set again in the script:
+// file names in its output would otherwise lose every character outside that page.
+func powerShellCommand(ctx context.Context, script string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psUTF8Output+script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd
+}
+
+const psUTF8Output = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
 
 func PSQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
