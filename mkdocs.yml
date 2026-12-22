@@ -1,5 +1,5 @@
 site_name: Tyto
-site_description: Windows forensic artifact collection and triage. Collect on the affected host, analyze anywhere.
+site_description: Windows evidence, collected and parsed. One executable for incident response that copies forensic artifacts, hashes them and turns them into CSV.
 site_url: https://liuchijang.github.io/Tyto/
 repo_url: https://github.com/Liuchijang/Tyto
 repo_name: Liuchijang/Tyto
@@ -13,10 +13,12 @@ hooks:
 
 theme:
   name: material
+  # Only holds the owl, drawn from the icon of tyto.exe.
+  custom_dir: docs/theme
   # System fonts, so no page load depends on a font CDN.
   font: false
   icon:
-    logo: material/owl
+    logo: tyto/owl
     repo: fontawesome/brands/github
   favicon: assets/favicon.svg
   features:

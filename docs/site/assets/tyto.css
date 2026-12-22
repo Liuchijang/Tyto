@@ -1,35 +1,196 @@
-/* Tyto is the barn owl genus: night teal and lamp amber. */
+/* Follows LogHandbook (liuchijang.github.io/LogHandbook): black and white with one red,
+   monospace only for small labels and code, hairlines instead of boxes. */
 :root {
-  --md-text-font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --md-code-font: "Cascadia Code", Consolas, ui-monospace, monospace;
-  --md-primary-fg-color: #17404a;
-  --md-primary-fg-color--light: #2b6472;
-  --md-primary-fg-color--dark: #0f2c33;
-  --md-primary-bg-color: #fff;
-  --md-accent-fg-color: #a8630b;
+  --md-text-font: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --md-code-font: ui-monospace, "SFMono-Regular", Menlo, "Cascadia Code", Consolas, "Liberation Mono", monospace;
 }
 [data-md-color-scheme="default"] {
-  --md-typeset-a-color: #16606f;
+  --ink: #171717; --body: #3a3a3a; --muted: #666; --surface: #f6f6f6;
+  --line: #e8e8e8; --line-strong: #c9c9c9; --brand: #d71921; --warn: #7a5000;
+  --star: #b4b4ba; --star-pink: #ec8fba;
+  --md-default-bg-color: #fff;
+  --md-typeset-mark-color: #ffe58a;
+  color-scheme: light;
 }
 [data-md-color-scheme="slate"] {
-  --md-hue: 195;
-  --md-primary-fg-color: #12323a;
-  --md-typeset-a-color: #7cc7d6;
-  --md-accent-fg-color: #f0b75a;
+  --ink: #ededed; --body: #bdbdbd; --muted: #8f8f8f; --surface: #161617;
+  --line: #232325; --line-strong: #3d3d40; --brand: #ff4a52; --warn: #ffb733;
+  --star: #fff; --star-pink: #ffafd7;
+  --md-default-bg-color: #0a0a0b;
+  --md-typeset-mark-color: #5c4a00;
+  color-scheme: dark;
+}
+[data-md-color-scheme] {
+  --md-default-fg-color: var(--ink);
+  --md-default-fg-color--light: var(--muted);
+  --md-default-fg-color--lighter: var(--line-strong);
+  --md-default-fg-color--lightest: var(--line);
+  --md-primary-fg-color: var(--md-default-bg-color);
+  --md-primary-bg-color: var(--ink);
+  --md-primary-bg-color--light: var(--muted);
+  --md-accent-fg-color: var(--brand);
+  --md-accent-fg-color--transparent: var(--surface);
+  --md-typeset-color: var(--body);
+  --md-typeset-a-color: var(--ink);
+  --md-typeset-table-color: var(--line);
+  --md-typeset-table-color--light: var(--surface);
+  --md-code-fg-color: var(--ink);
+  --md-code-bg-color: var(--surface);
+  --md-footer-bg-color: var(--md-default-bg-color);
+  --md-footer-bg-color--dark: var(--md-default-bg-color);
+  --md-footer-fg-color: var(--ink);
+  --md-footer-fg-color--light: var(--muted);
+  --md-footer-fg-color--lighter: var(--muted);
+}
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 3px; }
+/* The box around it changes colour instead. */
+.md-search__input:focus-visible { outline: 0; }
+
+/* Header: owl, name, search beside it, controls at the end. */
+.md-grid { max-width: 66rem; }
+.md-header, .md-header--shadow { background: var(--md-default-bg-color); color: var(--ink); box-shadow: none; }
+.md-tabs { background: var(--md-default-bg-color); color: var(--ink); border-bottom: 1px solid var(--line); }
+.md-header__button.md-logo { padding: 0.3rem; margin: 0.2rem 0 0.2rem 0.2rem; }
+.md-header__button.md-logo svg { height: 28px; width: 28px; }
+.md-header__title { font-size: 0.8rem; letter-spacing: -0.01em; }
+/* The name is drawn on a pixel grid like the owl, with strokes as wide as its legs. Sized
+   in whole pixels to stay sharp. The text is still there for screen readers. */
+.md-header__topic:first-child .md-ellipsis { display: block; width: 69px; height: 21px; overflow: hidden; text-indent: -100vw; background: currentColor; -webkit-mask: url(wordmark.svg) 0 0 / 100% 100% no-repeat; mask: url(wordmark.svg) 0 0 / 100% 100% no-repeat; }
+.md-header__topic:first-child { display: flex; align-items: center; height: 100%; }
+.md-source { font-size: 0.6rem; color: var(--muted); }
+.md-source:hover { opacity: 1; color: var(--ink); }
+.md-source__icon svg { width: 0.95rem; height: 0.95rem; }
+.md-source__repository { max-width: none; line-height: 1.6; }
+.md-header .md-icon svg { width: 1rem; height: 1rem; }
+
+@media screen and (min-width: 60em) {
+  [dir] .md-header__title { flex: 0 0 auto; width: 87px; margin-left: 4px; }
+  /* The page title replaces the name on scroll; here there is no room and the page shows it. */
+  .md-header__title--active .md-header__topic:first-child { opacity: 1; transform: none; z-index: 0; pointer-events: auto; }
+  .md-header__title .md-header__topic + .md-header__topic { display: none; }
+  .md-search { order: 1; }
+  .md-header__option { order: 2; margin-left: auto; }
+  [dir] .md-header__source { order: 3; width: auto; margin: 0 0.8rem 0 0.2rem; }
+  /* The theme button collapses while the search is open; the bar keeps its height. */
+  .md-header__inner { min-height: 2.5rem; }
+  .md-search__inner { width: 15rem; float: none; padding: 0.3rem 0; }
+  [data-md-toggle="search"]:checked ~ .md-header .md-search__inner { width: 26rem; }
+  .md-search__form { height: 1.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); transition: border-color 0.15s; }
+  .md-search__form:hover { background: var(--surface); border-color: var(--line-strong); }
+  [data-md-toggle="search"]:checked ~ .md-header .md-search__form { border-color: var(--line-strong); border-radius: 6px 6px 0 0; box-shadow: none; background: var(--surface); }
+  .md-search__input { font-size: 0.64rem; color: var(--ink); }
+  .md-search__input::placeholder, .md-search__input + .md-search__icon { color: var(--muted); }
+  .md-search__icon[for="__search"] { top: 0.27rem; }
+  .md-search__icon.md-icon svg { width: 0.8rem; height: 0.8rem; }
+  .md-search__options { top: 0.25rem; }
+  [data-md-toggle="search"]:checked ~ .md-header .md-search__scrollwrap { width: 100%; }
+  .md-search__output { top: 1.8rem; border: 1px solid var(--line-strong); border-top: 0; border-radius: 0 0 6px 6px; }
+}
+.md-search-result .md-typeset :is(h1, h2) { margin: 0.5rem 0; padding: 0; border: 0; font-size: 0.72rem; }
+.md-search-result__meta { background: var(--surface); }
+.md-search-result mark, .md-typeset mark { color: inherit; background: var(--md-typeset-mark-color); text-decoration: none; border-radius: 2px; }
+
+[dir] .md-tabs__list { height: 1.9rem; contain: none; gap: 1.1rem; margin-left: 0.5rem; }
+.md-tabs__item { height: 100%; padding: 0; }
+.md-tabs__link { display: flex; align-items: center; height: 100%; margin: 0; font-size: 0.65rem; opacity: 1; color: var(--muted); border-bottom: 1px solid transparent; transition: color 0.15s; }
+.md-tabs__link:hover { color: var(--ink); }
+.md-tabs__item--active .md-tabs__link { color: var(--ink); font-weight: 500; border-bottom-color: var(--brand); }
+
+/* Side lists */
+.md-nav { font-size: 0.64rem; }
+.md-nav__link { color: var(--muted); transition: color 0.15s; }
+.md-nav__link:is(:hover, :focus), .md-nav__link--active,
+.md-nav__item .md-nav__link--active { color: var(--ink); }
+.md-nav__title, .md-sidebar--primary .md-nav__item--section > .md-nav__link {
+  font-family: var(--md-code-font); font-size: 0.52rem; font-weight: 500;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+}
+@media screen and (min-width: 76.25em) {
+  .md-sidebar--primary .md-nav__link { margin-top: 0; padding: 0.2rem 0.6rem; }
+  .md-sidebar--primary .md-nav__item--section { margin: 0.9rem 0; }
+  /* Entries hang on a hairline, each drawing its own piece; the current one's is red. */
+  [dir] .md-sidebar--primary .md-nav__item--section .md-nav__item--section > .md-nav > .md-nav__list { margin-left: 1.2rem; padding: 0; }
+  .md-sidebar--primary a.md-nav__link { border-left: 1px solid transparent; }
+  .md-sidebar--primary .md-nav__item--section .md-nav__item--section a.md-nav__link { border-left-color: var(--line); }
+  .md-sidebar--primary .md-nav__item--section a.md-nav__link.md-nav__link--active.md-nav__link--active { border-left-color: var(--brand); font-weight: 500; }
+  /* The tab already names the section. */
+  .md-nav--lifted > .md-nav__list > .md-nav__item--active > .md-nav__link { display: none; }
 }
 
-.md-typeset h1 { font-weight: 650; letter-spacing: -0.015em; color: var(--md-default-fg-color); }
-.md-typeset h2 { font-weight: 620; letter-spacing: -0.01em; }
+/* Text */
+.md-main__inner { margin-top: 1.4rem; }
+.md-content__inner { padding-bottom: 2.5rem; }
+.md-typeset { font-size: 0.75rem; line-height: 1.7; }
+.md-typeset :is(h1, h2, h3, h4) { color: var(--ink); text-wrap: balance; }
+.md-typeset h1 { margin: 0 0 1.4rem; font-size: 1.5rem; font-weight: 600; line-height: 1.25; letter-spacing: -0.022em; }
+.md-typeset h2 { margin: 2.6rem 0 0.8rem; font-size: 1.02rem; font-weight: 600; letter-spacing: -0.014em; }
+.md-typeset h3 { margin: 1.8rem 0 0.5rem; font-size: 0.82rem; font-weight: 600; letter-spacing: -0.006em; }
+.md-typeset h4 { font-size: 0.75rem; font-weight: 600; }
+.md-typeset strong { color: var(--ink); font-weight: 600; }
+.md-typeset a { text-decoration: underline; text-decoration-thickness: 1px; text-decoration-color: var(--line-strong); text-underline-offset: 3px; transition: color 0.15s, text-decoration-color 0.15s; }
+.md-typeset a:is(:hover, :focus) { color: var(--ink); text-decoration-color: var(--brand); }
+.md-typeset .headerlink { text-decoration: none; }
+.md-typeset hr { border-color: var(--line); }
 
-/* The reference is mostly wide tables whose first columns are short identifiers. */
-.md-typeset table:not([class]) { font-size: 0.68rem; }
-.md-typeset table:not([class]) th { min-width: 0; }
+.md-typeset code { border-radius: 4px; font-size: 0.86em; }
+.md-typeset pre > code { padding: 0.8rem 1rem; border: 1px solid var(--line); border-radius: 8px; font-size: 0.64rem; line-height: 1.65; }
+/* One colour in code; only comments step back. */
+.md-typeset .highlight pre code span { color: inherit; }
+.md-typeset .highlight pre code :is(.c, .c1, .cm) { color: var(--muted); }
+.md-typeset .md-code__nav { background: transparent; }
+.md-typeset .md-code__button { color: var(--muted); }
+.md-typeset .md-code__button:is(:hover, :focus) { color: var(--ink); }
+
+/* Tables: rows ruled, no box. The reference is mostly wide tables whose first columns are
+   short identifiers, so those do not break. */
+.md-typeset table:not([class]) { font-size: 0.67rem; border: 0; border-radius: 0; background: none; }
+.md-typeset table:not([class]) th { min-width: 0; padding: 0.4rem 1rem 0.5rem 0; font-size: 0.62rem; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--line-strong); vertical-align: bottom; }
+.md-typeset table:not([class]) td { padding: 0.55rem 1rem 0.55rem 0; border-top: 1px solid var(--line); }
+.md-typeset table:not([class]) tbody tr:first-child td { border-top: 0; }
+.md-typeset table:not([class]) tbody tr:hover { background: none; box-shadow: none; }
 .md-typeset table:not([class]) td:first-child code,
 .md-typeset table:not([class]) td:not(:last-child) code:only-child { white-space: nowrap; }
 
-.tyto-lead { font-size: 1.02rem; line-height: 1.6; max-width: 38rem; }
-.md-typeset .tyto-shot { display: block; width: 100%; max-width: 860px; margin: 1.6rem 0; border-radius: 6px; }
-.md-typeset .md-button { margin: 0 0.4rem 0.4rem 0; }
-[data-md-color-scheme="slate"] .md-typeset .md-button { color: #7cc7d6; border-color: #2b6472; }
-[data-md-color-scheme="slate"] .md-typeset .md-button--primary { color: #fff; background-color: #2b6472; }
-.md-typeset .md-button:is(:hover, :focus) { color: #fff; background-color: #a8630b; border-color: #a8630b; }
+.md-typeset .admonition.admonition { padding: 0.1rem 1rem; border: 1px solid var(--line); border-radius: 8px; box-shadow: none; font-size: 0.7rem; }
+.md-typeset .admonition > .admonition-title { margin: 0.6rem 0 0; padding: 0 0 0 1.2rem; border: 0; background: none; font-weight: 600; color: var(--ink); }
+.md-typeset .admonition > .admonition-title::before { left: 0; top: 0.12rem; width: 0.85rem; height: 0.85rem; background-color: var(--warn); }
+.md-typeset .admonition > .admonition-title + p { margin-top: 0.2rem; }
+
+.md-typeset .tabbed-labels > label { font-size: 0.66rem; font-weight: 500; }
+.md-typeset .tabbed-labels > label > a { text-decoration: none; }
+.md-typeset .md-button { padding: 0.38rem 0.95rem; font-size: 0.68rem; font-weight: 500; text-decoration: none; color: var(--ink); border: 1px solid var(--line-strong); border-radius: 6px; transition: background-color 0.15s, border-color 0.15s; }
+.md-typeset .md-button:is(:hover, :focus) { color: var(--ink); background: var(--surface); border-color: var(--muted); }
+.md-typeset .md-button--primary { color: var(--md-default-bg-color); background: var(--ink); border-color: var(--ink); }
+.md-typeset .md-button--primary:is(:hover, :focus) { color: var(--md-default-bg-color); background: var(--body); border-color: var(--body); }
+
+/* Home */
+.md-content__inner.md-content__inner:has(> .tyto-hero) { max-width: 46rem; margin-inline: auto; }
+@media screen and (max-width: 48em) { .md-content__inner.md-content__inner:has(> .tyto-hero) { margin-inline: 0.8rem; } }
+/* Out of the flow, or it pushes a centred title to the left. */
+.md-content__inner:has(> .tyto-hero) .headerlink { position: absolute; }
+.tyto-hero { padding-top: 1.4rem; text-align: center; }
+/* The night sky of the tool's banner: its two glyphs and two colours, and as still. */
+.md-main:has(.tyto-hero) { position: relative; overflow-x: clip; }
+.md-content__inner:has(> .tyto-hero) > * { position: relative; }
+.md-content__inner.md-content__inner:has(> .tyto-hero) > .tyto-hero { position: static; }
+.tyto-hero > :not(.tyto-stars) { position: relative; }
+.tyto-stars { position: absolute; top: 0; left: 0; width: 100%; height: 640px; pointer-events: none; -webkit-mask-image: linear-gradient(#000 45%, transparent); mask-image: linear-gradient(#000 45%, transparent); }
+.tyto-stars svg { display: block; width: 100%; height: 100%; }
+.tyto-stars path { fill: var(--star); opacity: 0.75; }
+.tyto-stars .pink { fill: var(--star-pink); opacity: 0.9; }
+.tyto-stars .far { opacity: 0.4; }
+.tyto-owl { width: 3rem; height: 3rem; fill: var(--ink); }
+.md-typeset .tyto-hero h1 { margin: 1rem 0; font-size: clamp(1.5rem, 1rem + 2.2vw, 2.2rem); line-height: 1.15; letter-spacing: -0.032em; }
+.md-typeset .tyto-lead { max-width: 31rem; margin: 0 auto 1.4rem; font-size: 0.82rem; color: var(--muted); text-wrap: pretty; }
+.md-typeset .tyto-hero .md-button { margin: 0 0.2rem 0.5rem; }
+.md-typeset .tyto-shot { display: block; width: 100%; margin: 1.8rem auto 0; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 1.2rem 3rem -1.2rem rgb(0 0 0 / 0.35); }
+.md-content__inner:has(> .tyto-hero) > h2 { margin: 3.6rem 0 1.2rem; text-align: center; font-size: 1.15rem; }
+.md-content__inner:has(> .tyto-hero) > .tyto-grid ~ p { text-align: center; }
+[dir] .md-typeset .tyto-grid ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 0 2.4rem; margin: 0; list-style: none; }
+[dir] .md-typeset .tyto-grid ul li { margin: 0; padding: 0.8rem 0; border-top: 1px solid var(--line); color: var(--muted); }
+.md-typeset .tyto-grid li strong { display: block; }
+
+.md-top { border: 1px solid var(--line); border-radius: 6px; box-shadow: none; color: var(--muted); background: var(--md-default-bg-color); }
+.md-footer { border-top: 1px solid var(--line); }
+.md-footer__title { font-size: 0.7rem; }
+.md-footer-meta { border-top: 1px solid var(--line); }
